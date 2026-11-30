@@ -23,9 +23,10 @@ Windows credentials, no RDP. See [hyper.md](hyper.md) for the details.
 
 Install the APK (`adb install -r app-release.apk`, or copy it over and open
 it). Enter the PC's name or address and the Hyper password, then **Connect**.
-The connection is remembered; tap it next time.
+The connection is remembered under **Your PCs**: tap it next time (the three
+dots, or a long press, edit or forget it).
 
-Options per PC:
+Options per PC (all but office mode under **More settings**):
 
 - **Office mode:** crisp text at 60 fps instead of the lowest latency. Switch
   live with Ctrl+Shift+O.
@@ -224,7 +225,7 @@ Touch, a trackpad and a mouse all work at the same time:
 
 | Device | What it does |
 |---|---|
-| Fingers on the screen | **Windows touch**: tap, flick to scroll, press and hold, pinch, edge swipes. Menu → "Fingers" (Touch or Mouse) makes them a mouse instead (tap = click, hold = right click, drag = drag, two fingers = scroll, two-finger tap = right click). |
+| Fingers on the screen | **Windows touch**, every finger as itself and the fingers of one moment together: tap, flick to scroll, press and hold, pinch, rotate, edge swipes. Menu → "Fingers" (Touch or Mouse) makes them a mouse instead (tap = click, hold = right click, drag = drag, two fingers = scroll, two-finger tap = right click). |
 | Trackpad (keyboard cover) | Android's pointer, drawn with the PC's cursor. Click and tap-to-click, right click, **two-finger scroll** (smooth, like a precision touchpad), **pinch to zoom** (Ctrl + wheel). |
 | Mouse | Pointer, all five buttons, the wheel (and tilt). |
 | Ctrl+Shift+M | Locks the mouse to the stream for games (raw relative motion, no acceleration). Press again to free it. |

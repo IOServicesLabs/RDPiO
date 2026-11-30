@@ -220,12 +220,32 @@ class StreamInput(private val density: Float) {
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN ->
                 Native.touch(e.getPointerId(i), 0, nx(e.getX(i)), ny(e.getY(i)))
-            MotionEvent.ACTION_MOVE -> for (p in 0 until e.pointerCount) Native.touch(e.getPointerId(p), 1, nx(e.getX(p)), ny(e.getY(p)))
+            MotionEvent.ACTION_MOVE -> together(e, 1)
             MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP ->
                 Native.touch(e.getPointerId(i), if (canceled) 3 else 2, nx(e.getX(i)), ny(e.getY(i)))
-            MotionEvent.ACTION_CANCEL -> for (p in 0 until e.pointerCount) Native.touch(e.getPointerId(p), 3, nx(e.getX(p)), ny(e.getY(p)))
+            MotionEvent.ACTION_CANCEL -> together(e, 3)
         }
         return true
+    }
+
+    /** (id, phase, x, y) a finger, for [Native.touches]; kept, not made anew a hundred times a second. */
+    private val fingers = IntArray(MAX_FINGERS * 4)
+
+    /**
+     * Every finger of [e] in one go: the PC gets the fingers of one moment
+     * together, as a touch screen reports them (one at a time, two fingers
+     * moving together reached Windows a frame apart, and a scroll wobbled like
+     * a pinch).
+     */
+    private fun together(e: MotionEvent, phase: Int) {
+        val n = e.pointerCount.coerceAtMost(MAX_FINGERS)
+        for (p in 0 until n) {
+            fingers[p * 4] = e.getPointerId(p)
+            fingers[p * 4 + 1] = phase
+            fingers[p * 4 + 2] = nx(e.getX(p))
+            fingers[p * 4 + 3] = ny(e.getY(p))
+        }
+        Native.touches(fingers, n)
     }
 
     // Fingers as a mouse (a PC without touch, or the user's choice).
@@ -322,6 +342,8 @@ class StreamInput(private val density: Float) {
     }
 
     private companion object {
+        /** Most fingers sent at once (Windows takes ten). */
+        const val MAX_FINGERS = 16
         /** MotionEvent's three-or-four-finger trackpad swipe (API 34; not in the public SDK). */
         const val CLASSIFICATION_MULTI_FINGER_SWIPE = 4
         val BUTTONS = listOf(

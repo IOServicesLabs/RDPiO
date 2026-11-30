@@ -2,21 +2,34 @@ package io.ioservices.rdpio
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.Context
 import android.content.Intent
+import android.content.res.ColorStateList
 import android.content.res.Configuration
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Rect
 import android.graphics.Typeface
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
+import android.graphics.drawable.StateListDrawable
 import android.os.Bundle
 import android.text.InputType
+import android.text.method.PasswordTransformationMethod
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowInsets
 import android.view.inputmethod.EditorInfo
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.Spinner
 import android.widget.Switch
@@ -39,11 +52,18 @@ class MainActivity : Activity() {
     private lateinit var saved: LinearLayout
     private lateinit var resume: Button
     private lateinit var cloud: LinearLayout
+    private lateinit var formTitle: TextView
+    /** The form's seldom-changed settings (port, frame rate, sizes, codec), folded away. */
+    private lateinit var more: Fold
     /** The centred column of cards (its width follows the window: see [onConfigurationChanged]). */
     private lateinit var content: LinearLayout
 
     /** Counts [fill]s: a password unsealed for an earlier one isn't put in the form. */
     private var fillSeq = 0
+
+    /** The saved PC being signed in to (its [key]), and the one whose sign-in failed, with why. */
+    private var going: String? = null
+    private var failed: Pair<String, String>? = null
 
     /** Windows 365: the signed-in account ("" when not), its Cloud PCs, and what's happening. */
     private var cloudUser = ""
@@ -64,13 +84,19 @@ class MainActivity : Activity() {
     private val textColor get() = getColor(R.color.text)
     private val muted get() = getColor(R.color.muted)
     private val accent get() = getColor(R.color.accent)
+    private val danger get() = getColor(R.color.danger)
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
     private companion object {
         const val SIGN_IN = 2
         const val IMPORT = 3
+        const val DEFAULT_PORT = 47998
+        val MEDIUM: Typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
     }
+
+    /** A part of a card that opens and closes under its heading. */
+    private class Fold(val view: View, val open: (Boolean) -> Unit)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -81,10 +107,11 @@ class MainActivity : Activity() {
         scaleChoices = listOf(0, 100, 125, 150, 175, 200, 225, 250)
         val hw = Native.codecs().split(',').filter { it.isNotBlank() }
         codecChoices = listOf("auto") + hw
+        val version = packageManager.getPackageInfo(packageName, 0).versionName
 
         val column = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(24), dp(28), dp(24), dp(28))
+            setPadding(dp(16), dp(24), dp(16), dp(28))
         }
         content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -93,24 +120,42 @@ class MainActivity : Activity() {
         column.gravity = Gravity.CENTER_HORIZONTAL
         column.addView(content)
 
-        content.addView(TextView(this).apply {
-            text = "rdpio"
-            textSize = 30f
-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            setTextColor(textColor)
+        // The mark and the name, and what this screen can show.
+        content.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(Glyph(context, ink, MARK).apply {
+                background = rounded(accent, 10)
+                setPadding(dp(7), dp(7), dp(7), dp(7))
+            }, LinearLayout.LayoutParams(dp(40), dp(40)))
+            addView(TextView(context).apply {
+                text = "rdpio"
+                textSize = 28f
+                typeface = MEDIUM
+                setTextColor(textColor)
+                setPadding(dp(12), 0, 0, 0)
+            }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            addView(TextView(context).apply {
+                text = version
+                textSize = 13f
+                setTextColor(muted)
+            })
         })
-        content.addView(TextView(this).apply {
-            text = "Hyper stream from your PC to this tablet · ${w}×${h} · up to $maxHz Hz · ${hw.joinToString(" / ").uppercase().ifEmpty { "no hardware decoder" }}"
-            setTextColor(muted)
-            textSize = 13f
-            setPadding(0, dp(2), 0, dp(20))
+        content.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(14), 0, dp(14))
+            addView(chip("$w×$h"))
+            addView(chip("$maxHz Hz"))
+            addView(chip(hw.joinToString(" · ").uppercase().ifEmpty { "no hardware decoder" }))
         })
 
         resume = Button(this).apply {
             isAllCaps = false
             textSize = 16f
+            typeface = MEDIUM
             setTextColor(ink)
-            background = rounded(accent, 6)
+            background = pressable(accent, 12)
+            stateListAnimator = null
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(52)).apply { bottomMargin = dp(12) }
             visibility = View.GONE
             setOnClickListener { startActivity(Intent(this@MainActivity, StreamActivity::class.java)) }
@@ -122,56 +167,65 @@ class MainActivity : Activity() {
 
         val form = card()
         content.addView(form)
+        formTitle = title("Connect to a PC")
+        form.addView(formTitle)
         form.addView(label("PC"))
         host = field("Name or address (Tailscale, LAN)", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
         form.addView(host)
-        form.addView(label("Port"))
-        port = field("47998", InputType.TYPE_CLASS_NUMBER).apply { setText("47998") }
-        form.addView(port)
         form.addView(label("Hyper password"))
         password = field("Set on the PC with rdpio --hyper-set-password", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD).apply {
             imeOptions = EditorInfo.IME_ACTION_GO
             setOnEditorActionListener { _, id, _ -> if (id == EditorInfo.IME_ACTION_GO) { go(null); true } else false }
         }
-        form.addView(password)
+        form.addView(revealable(password))
         remember = switch("Remember the password", true)
         form.addView(remember)
         office = switch("Office mode (crisp text, 60 fps) instead of game mode", false)
         form.addView(office)
 
-        form.addView(label("Frame rate"))
+        val settings = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        settings.addView(label("Port"))
+        port = field("$DEFAULT_PORT", InputType.TYPE_CLASS_NUMBER).apply { setText("$DEFAULT_PORT") }
+        settings.addView(port)
+        settings.addView(label("Frame rate"))
         fps = spinner(fpsChoices.map { if (it == 0) "This screen's fastest ($maxHz Hz)" else "$it fps" })
-        form.addView(fps)
-        form.addView(label("PC display size"))
+        settings.addView(fps)
+        settings.addView(label("PC display size"))
         resolution = spinner(resolutionChoices.map { pct -> "${w * pct / 100}×${h * pct / 100}" + if (pct == 100) " (this screen)" else "" })
-        form.addView(resolution)
-        form.addView(TextView(this).apply {
+        settings.addView(resolution)
+        settings.addView(TextView(this).apply {
             text = "What the PC renders at. To send fewer pixels on a slow connection use Menu → Game/Office resolution (Auto by default)."
             setTextColor(muted)
             textSize = 12f
-            setPadding(0, dp(4), 0, 0)
+            setPadding(0, dp(6), 0, 0)
         })
-        form.addView(label("Text size on the PC"))
+        settings.addView(label("Text size on the PC"))
         scale = spinner(scaleChoices.map { if (it == 0) "Automatic (${Screen.autoScale(this)}%)" else "$it%" })
-        form.addView(scale)
-        form.addView(label("Video codec"))
+        settings.addView(scale)
+        settings.addView(label("Video codec"))
         codec = spinner(codecChoices.map { if (it == "auto") "Automatic" else it.uppercase() })
-        form.addView(codec)
+        settings.addView(codec)
+        more = fold("More settings", settings, accent)
+        form.addView(more.view)
 
         connect = Button(this).apply {
             text = "Connect"
             isAllCaps = false
             textSize = 16f
+            typeface = MEDIUM
             setTextColor(ink)
-            background = rounded(accent, 6)
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(52)).apply { topMargin = dp(20) }
+            background = pressable(accent, 12)
+            stateListAnimator = null
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(52)).apply { topMargin = dp(12) }
             setOnClickListener { go(null) }
         }
         form.addView(connect)
         message = TextView(this).apply {
-            setTextColor(getColor(R.color.danger))
+            setTextColor(danger)
             textSize = 14f
-            setPadding(0, dp(12), 0, 0)
+            background = rounded(danger and 0x00FFFFFF or 0x1F000000, 10)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(12) }
             visibility = View.GONE
         }
         form.addView(message)
@@ -179,19 +233,40 @@ class MainActivity : Activity() {
         cloud = card()
         content.addView(cloud)
 
-        content.addView(TextView(this).apply {
-            text = "On the PC: install rdpio and its Hyper service (rdpio --hyper-service-install, once, as admin), " +
-                "set the password with rdpio --hyper-set-password, and use the same rdpio version as this app (${packageManager.getPackageInfo(packageName, 0).versionName}).\n\n" +
-                Hotkeys.ALL
+        val help = card()
+        content.addView(help)
+        help.addView(fold("Set up the PC", TextView(this).apply {
+            text = "Install rdpio on the PC and its Hyper service (rdpio --hyper-service-install, once, as admin), " +
+                "then set the password with rdpio --hyper-set-password. The PC and this app should run the same rdpio version ($version)."
             setTextColor(muted)
-            textSize = 12f
-            setPadding(dp(4), dp(18), dp(4), 0)
-        })
+            textSize = 13f
+            setLineSpacing(dp(3).toFloat(), 1f)
+            setPadding(0, 0, 0, dp(6))
+        }, textColor).view)
+        help.addView(fold("Keyboard shortcuts", LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            Hotkeys.LIST.forEach { (keys, does) -> addView(shortcut(keys, does)) }
+            setPadding(0, 0, 0, dp(4))
+        }, textColor).view)
 
+        // Under the system's bars and around the on-screen keyboard by hand
+        // (Android 15 draws every app edge to edge, where the keyboard no
+        // longer resizes the window: it covered the password and Connect).
+        window.setDecorFitsSystemWindows(false)
         setContentView(ScrollView(this).apply {
             setBackgroundColor(ink)
             isFillViewport = true
             addView(column)
+            setOnApplyWindowInsetsListener { v, insets ->
+                val i = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout() or WindowInsets.Type.ime())
+                v.setPadding(i.left, i.top, i.right, i.bottom)
+                // (The keyboard came up: what's being typed in, and a little
+                // of what follows it, stays in sight.)
+                v.post {
+                    currentFocus?.let { f -> f.requestRectangleOnScreen(Rect(0, 0, f.width, f.height + dp(72)), false) }
+                }
+                WindowInsets.CONSUMED
+            }
         })
         showSaved()
         Store.load(this).firstOrNull()?.let { fill(it) }
@@ -235,51 +310,57 @@ class MainActivity : Activity() {
         setIntent(intent)
     }
 
+    private fun key(pc: Pc) = "${pc.host}:${pc.port}"
+
     private fun showSaved() {
         saved.removeAllViews()
         val pcs = Store.load(this)
+        formTitle.text = if (pcs.isEmpty()) "Connect to a PC" else "Another PC"
         if (pcs.isEmpty()) return
-        saved.addView(label("Saved PCs"))
+        saved.addView(label("Your PCs").apply { setPadding(dp(4), 0, 0, dp(8)) })
         pcs.forEach { pc ->
-            saved.addView(LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                background = rounded(panel, 6, line)
-                setPadding(dp(16), dp(12), dp(16), dp(12))
-                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(8) }
-                addView(TextView(context).apply {
-                    text = pc.host
-                    textSize = 17f
-                    setTextColor(textColor)
-                })
-                addView(TextView(context).apply {
-                    text = listOfNotNull(
-                        if (pc.office) "Office mode" else "Game mode",
-                        if (pc.password.isNotEmpty()) "password saved" else "asks for the password",
-                        if (pc.port != 47998) "port ${pc.port}" else null,
-                    ).joinToString(" · ") + "   — tap to connect, hold to edit"
-                    textSize = 12f
-                    setTextColor(muted)
-                })
-                isClickable = true
-                setOnClickListener {
+            val why = failed?.takeIf { it.first == key(pc) }?.second
+            val about = listOfNotNull(
+                if (pc.office) "Office mode" else "Game mode",
+                if (pc.password.isNotEmpty()) "password saved" else "asks for the password",
+                if (pc.port != DEFAULT_PORT) "port ${pc.port}" else null,
+            ).joinToString(" · ")
+            val edit = {
+                AlertDialog.Builder(this)
+                    .setTitle(pc.host)
+                    .setItems(arrayOf("Edit", "Forget")) { _, which ->
+                        if (which == 0) {
+                            fill(pc)
+                            host.requestFocus()
+                        } else {
+                            Store.forget(this, pc)
+                            showSaved()
+                        }
+                    }
+                    .show()
+                Unit
+            }
+            saved.addView(
+                row(
+                    name = pc.host,
+                    about = when {
+                        going == key(pc) -> "Signing in…"
+                        why != null -> why
+                        else -> about
+                    },
+                    aboutColor = if (why != null && going != key(pc)) danger else muted,
+                    fill = panel,
+                    working = going == key(pc),
+                    more = edit,
+                ) {
                     if (pc.password.isNotEmpty()) fill(pc) { go(pc) } else {
                         fill(pc)
                         password.requestFocus()
                     }
-                }
-                setOnLongClickListener {
-                    AlertDialog.Builder(this@MainActivity)
-                        .setTitle(pc.host)
-                        .setItems(arrayOf("Edit", "Forget")) { _, which ->
-                            if (which == 0) fill(pc) else {
-                                Store.forget(this@MainActivity, pc)
-                                showSaved()
-                            }
-                        }
-                        .show()
-                    true
-                }
-            })
+                }.apply {
+                    (layoutParams as LinearLayout.LayoutParams).bottomMargin = dp(8)
+                },
+            )
         }
     }
 
@@ -299,6 +380,8 @@ class MainActivity : Activity() {
         resolution.setSelection(resolutionChoices.indexOf(pc.resolution).coerceAtLeast(0))
         scale.setSelection(scaleChoices.indexOf(pc.scale).coerceAtLeast(0))
         codec.setSelection(codecChoices.indexOf(pc.codec).coerceAtLeast(0))
+        // (Settings that aren't the usual ones are shown, not folded away.)
+        more.open(pc.port != DEFAULT_PORT || pc.fps != 0 || pc.resolution != 100 || pc.scale != 0 || pc.codec != "auto")
         if (pc.password.isEmpty()) {
             then?.invoke()
             return
@@ -322,7 +405,7 @@ class MainActivity : Activity() {
         if (pw.isEmpty()) return showMessage("Enter the Hyper password.")
         val pc = Pc(
             host = h,
-            port = port.text.toString().toIntOrNull() ?: 47998,
+            port = port.text.toString().toIntOrNull() ?: DEFAULT_PORT,
             password = if (remember.isChecked) Secret.seal(pw) else "",
             office = office.isChecked,
             fps = fpsChoices[fps.selectedItemPosition.coerceAtLeast(0)],
@@ -338,22 +421,32 @@ class MainActivity : Activity() {
         val sc = if (pc.scale == 0) Screen.autoScale(this) else pc.scale
         busy = true
         connect.isEnabled = false
+        connect.alpha = 0.6f
         connect.text = "Signing in…"
         message.visibility = View.GONE
+        // (A saved PC says so itself: the form may be off the screen.)
+        going = saved?.let { key(it) }
+        failed = null
+        showSaved()
         thread(name = "sign-in") {
             val err = Native.connect(pc.host, pc.port, pw, w, ht, hz, sc, pc.office, pc.codec)
             runOnUiThread {
                 busy = false
                 connect.isEnabled = true
+                connect.alpha = 1f
                 connect.text = "Connect"
+                going = null
                 if (err.isEmpty()) {
                     Store.remember(this, pc)
+                    showSaved()
                     startActivity(Intent(this, StreamActivity::class.java).putExtra("fps", hz).putExtra("host", pc.host))
                 } else {
                     if (err.contains("wrong Hyper password") && saved != null) {
                         Store.remember(this, saved.copy(password = ""))
                         password.setText("")
                     }
+                    if (saved != null) failed = key(saved) to err
+                    showSaved()
                     showMessage(err)
                 }
             }
@@ -451,9 +544,12 @@ class MainActivity : Activity() {
         if (bad.isNotEmpty()) showMessage("Not imported: " + bad.distinct().joinToString("; "))
     }
 
+    /** The Cloud PC being connected to (its place in [cloudPcs]), or -1. */
+    private var cloudGoing = -1
+
     private fun showCloud() {
         cloud.removeAllViews()
-        cloud.addView(label("Windows 365"))
+        cloud.addView(title("Windows 365"))
         if (cloudUser.isEmpty() && cloudStatus.isEmpty()) {
             cloud.addView(note("Your Cloud PCs, with this tablet's mic and camera."))
             cloud.addView(button("Sign in") {
@@ -465,69 +561,58 @@ class MainActivity : Activity() {
             // (Whether one is kept, not unsealed: that's a Keystore round trip.)
             val keptPassword = CloudStore.hasPassword(this)
             cloudPcs.forEachIndexed { i, (name, key) ->
-                cloud.addView(LinearLayout(this).apply {
-                    orientation = LinearLayout.VERTICAL
-                    background = rounded(ink, 6, line)
-                    setPadding(dp(16), dp(12), dp(16), dp(12))
-                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) }
-                    addView(TextView(context).apply {
-                        text = name
-                        textSize = 17f
-                        setTextColor(textColor)
-                    })
-                    addView(TextView(context).apply {
-                        text = (if (keptPassword) "password saved" else "asks for the password") + "   — tap to connect"
-                        textSize = 12f
-                        setTextColor(muted)
-                    })
-                    isClickable = true
-                    setOnClickListener { connectCloud(i, name) }
-                    if (key.isNotEmpty()) setOnLongClickListener {
-                        AlertDialog.Builder(this@MainActivity)
+                val forget = if (key.isEmpty()) null else {
+                    {
+                        AlertDialog.Builder(this)
                             .setTitle(name)
                             .setItems(arrayOf("Forget")) { _, _ ->
                                 Native.w365Forget(key)
-                                CloudStore.forgetImported(this@MainActivity, key)
+                                CloudStore.forgetImported(this, key)
                                 listCloud()
                             }
                             .show()
-                        true
+                        Unit
                     }
-                })
+                }
+                cloud.addView(
+                    row(
+                        name = name,
+                        about = if (cloudGoing == i) "Connecting…" else if (keptPassword) "password saved" else "asks for the password",
+                        aboutColor = muted,
+                        fill = ink,
+                        working = cloudGoing == i,
+                        more = forget,
+                    ) { connectCloud(i, name) }.apply {
+                        (layoutParams as LinearLayout.LayoutParams).topMargin = dp(8)
+                    },
+                )
             }
             if (cloudStatus.isEmpty()) {
-                cloud.addView(TextView(this).apply {
-                    text = "Import .rdp file"
-                    textSize = 14f
-                    setTextColor(accent)
-                    setPadding(0, dp(14), 0, 0)
-                    setOnClickListener {
+                cloud.addView(LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    setPadding(0, dp(8), 0, 0)
+                    addView(link("Import .rdp file") {
                         val pick = Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
                             .setType("*/*").putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
                         @Suppress("DEPRECATION")
                         startActivityForResult(pick, IMPORT)
-                    }
-                })
-                cloud.addView(TextView(this).apply {
-                    text = "Sign out"
-                    textSize = 14f
-                    setTextColor(accent)
-                    setPadding(0, dp(14), 0, 0)
-                    setOnClickListener {
+                    })
+                    addView(link("Sign out") {
                         Native.w365SignOut()
                         CloudStore.signOut(this@MainActivity)
                         cloudUser = ""
                         cloudPcs = emptyList()
                         cloudError = ""
                         showCloud()
-                    }
+                    })
                 })
             }
         }
-        if (cloudStatus.isNotEmpty()) cloud.addView(note(cloudStatus))
+        // (A connect under way is told on its own row.)
+        if (cloudStatus.isNotEmpty() && cloudGoing < 0) cloud.addView(note(cloudStatus).apply { setPadding(0, dp(10), 0, 0) })
         if (cloudError.isNotEmpty()) cloud.addView(TextView(this).apply {
             text = cloudError
-            setTextColor(getColor(R.color.danger))
+            setTextColor(danger)
             textSize = 14f
             setPadding(0, dp(12), 0, 0)
         })
@@ -576,6 +661,7 @@ class MainActivity : Activity() {
     private fun startCloud(index: Int, name: String, password: String, kept: Boolean) {
         val (sw, sh) = Screen.size(this)
         busy = true
+        cloudGoing = index
         cloudStatus = "Connecting to $name…"
         cloudError = ""
         showCloud()
@@ -584,6 +670,7 @@ class MainActivity : Activity() {
             val err = Native.w365Connect(index, password, sw and 1.inv(), sh and 1.inv())
             runOnUiThread {
                 busy = false
+                cloudGoing = -1
                 cloudStatus = ""
                 if (err.isEmpty()) {
                     showCloud()
@@ -611,8 +698,10 @@ class MainActivity : Activity() {
         text = s
         isAllCaps = false
         textSize = 16f
+        typeface = MEDIUM
         setTextColor(ink)
-        background = rounded(accent, 6)
+        background = pressable(accent, 12)
+        stateListAnimator = null
         layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(52)).apply { topMargin = dp(12) }
         setOnClickListener { f() }
     }
@@ -630,11 +719,26 @@ class MainActivity : Activity() {
         stroke?.let { setStroke(dp(1), it) }
     }
 
+    /** [rounded], answering a press (and the keyboard's focus) with a ripple inside its corners. */
+    private fun pressable(fill: Int, radiusDp: Int, stroke: Int? = null): Drawable =
+        RippleDrawable(ColorStateList.valueOf(0x33FFFFFF), rounded(fill, radiusDp, stroke), rounded(Color.WHITE, radiusDp))
+
+    /** A press answered with no shape of its own (a line of text, an icon). */
+    private fun pressed(): Drawable = RippleDrawable(ColorStateList.valueOf(0x33FFFFFF), null, rounded(Color.WHITE, 8))
+
     private fun card() = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
-        background = rounded(panel, 6, line)
-        setPadding(dp(18), dp(10), dp(18), dp(18))
-        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) }
+        background = rounded(panel, 14, line)
+        setPadding(dp(18), dp(16), dp(18), dp(18))
+        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(12) }
+    }
+
+    /** A card's heading. */
+    private fun title(s: String) = TextView(this).apply {
+        text = s
+        textSize = 17f
+        typeface = MEDIUM
+        setTextColor(textColor)
     }
 
     private fun label(s: String) = TextView(this).apply {
@@ -646,15 +750,180 @@ class MainActivity : Activity() {
         setPadding(0, dp(14), 0, dp(6))
     }
 
+    /** A fact about this screen, in a pill. */
+    private fun chip(s: String) = TextView(this).apply {
+        text = s
+        textSize = 12f
+        setTextColor(muted)
+        background = rounded(panel, 20, line)
+        setPadding(dp(10), dp(4), dp(10), dp(4))
+        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(6) }
+    }
+
+    /** A line of text that does something. */
+    private fun link(s: String, f: () -> Unit) = TextView(this).apply {
+        text = s
+        textSize = 14f
+        typeface = MEDIUM
+        setTextColor(accent)
+        gravity = Gravity.CENTER_VERTICAL
+        minHeight = dp(44)
+        background = pressed()
+        isClickable = true
+        isFocusable = true
+        // (Its text in line with the card's; the press reaches a little wider.)
+        setPadding(dp(8), 0, dp(8), 0)
+        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            marginStart = -dp(8)
+            marginEnd = dp(16)
+        }
+        setOnClickListener { f() }
+    }
+
+    /**
+     * A PC to connect to: its picture, its [name] and a line [about] it; tapped,
+     * [connect]. [working] shows it's being connected to; [more] (the three
+     * dots, or a long press) is what else can be done with it.
+     */
+    private fun row(name: String, about: String, aboutColor: Int, fill: Int, working: Boolean, more: (() -> Unit)?, connect: () -> Unit) =
+        LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = pressable(fill, 12, line)
+            minimumHeight = dp(68)
+            setPadding(dp(14), dp(10), dp(6), dp(10))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            isClickable = true
+            isFocusable = true
+            addView(Glyph(context, accent, MONITOR).apply {
+                background = rounded(if (fill == panel) ink else panel, 10, line)
+                setPadding(dp(8), dp(8), dp(8), dp(8))
+            }, LinearLayout.LayoutParams(dp(40), dp(40)))
+            addView(LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(14), 0, dp(8), 0)
+                addView(TextView(context).apply {
+                    text = name
+                    textSize = 17f
+                    setTextColor(textColor)
+                    isSingleLine = true
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                })
+                addView(TextView(context).apply {
+                    text = about
+                    textSize = 13f
+                    setTextColor(aboutColor)
+                    setPadding(0, dp(2), 0, 0)
+                })
+            }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            when {
+                working -> addView(ProgressBar(context, null, android.R.attr.progressBarStyleSmall).apply {
+                    indeterminateTintList = ColorStateList.valueOf(accent)
+                }, LinearLayout.LayoutParams(dp(20), dp(20)).apply { marginEnd = dp(14) })
+                more != null -> addView(Glyph(context, muted, DOTS).apply {
+                    background = pressed()
+                    setPadding(dp(12), dp(12), dp(12), dp(12))
+                    contentDescription = "More for $name"
+                    isClickable = true
+                    isFocusable = true
+                    setOnClickListener { more() }
+                }, LinearLayout.LayoutParams(dp(48), dp(48)))
+            }
+            setOnClickListener { connect() }
+            if (more != null) setOnLongClickListener {
+                more()
+                true
+            }
+        }
+
+    /** [body] under a heading that opens and closes it (closed to begin with). */
+    private fun fold(heading: String, body: View, color: Int): Fold {
+        val chevron = Glyph(this, color, CHEVRON)
+        body.visibility = View.GONE
+        val head = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(48)
+            background = pressed()
+            isClickable = true
+            isFocusable = true
+            addView(TextView(context).apply {
+                text = heading
+                textSize = 15f
+                typeface = MEDIUM
+                setTextColor(color)
+            }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            addView(chevron, LinearLayout.LayoutParams(dp(24), dp(24)))
+        }
+        val open = { on: Boolean ->
+            body.visibility = if (on) View.VISIBLE else View.GONE
+            chevron.animate().rotation(if (on) 180f else 0f).setDuration(140)
+            Unit
+        }
+        head.setOnClickListener { open(body.visibility != View.VISIBLE) }
+        return Fold(LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(head)
+            addView(body)
+        }, open)
+    }
+
+    /** A shortcut: its keys, and what they do. */
+    private fun shortcut(keys: String, does: String) = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(0, dp(4), 0, dp(4))
+        addView(TextView(context).apply {
+            text = keys
+            textSize = 12f
+            typeface = Typeface.MONOSPACE
+            setTextColor(textColor)
+            background = rounded(ink, 6, line)
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+        })
+        addView(TextView(context).apply {
+            text = does
+            textSize = 13f
+            setTextColor(muted)
+            setPadding(dp(12), 0, 0, 0)
+        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+    }
+
     private fun field(hint: String, type: Int) = EditText(this).apply {
         this.hint = hint
         inputType = type
         isSingleLine = true
         textSize = 16f
         setTextColor(textColor)
-        setHintTextColor(muted)
-        background = rounded(ink, 4, line)
+        setHintTextColor(muted and 0x00FFFFFF or 0x99000000.toInt())
+        // (Lit while it's the one being typed in.)
+        background = StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_focused), rounded(ink, 10, accent))
+            addState(intArrayOf(), rounded(ink, 10, line))
+        }
+        minHeight = dp(48)
         setPadding(dp(12), dp(10), dp(12), dp(10))
+    }
+
+    /** A password [field] with Show / Hide at its end. */
+    private fun revealable(field: EditText) = FrameLayout(this).apply {
+        field.setPadding(field.paddingLeft, field.paddingTop, dp(68), field.paddingBottom)
+        addView(field, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        addView(TextView(context).apply {
+            text = "Show"
+            textSize = 13f
+            typeface = MEDIUM
+            setTextColor(accent)
+            gravity = Gravity.CENTER
+            background = pressed()
+            isClickable = true
+            setOnClickListener {
+                val hidden = field.transformationMethod != null
+                field.transformationMethod = if (hidden) null else PasswordTransformationMethod.getInstance()
+                text = if (hidden) "Hide" else "Show"
+                field.setSelection(field.text.length)
+            }
+        }, FrameLayout.LayoutParams(dp(60), dp(40), Gravity.END or Gravity.CENTER_VERTICAL).apply { marginEnd = dp(4) })
     }
 
     private fun switch(s: String, on: Boolean) = Switch(this).apply {
@@ -662,12 +931,14 @@ class MainActivity : Activity() {
         isChecked = on
         textSize = 14f
         setTextColor(textColor)
-        setPadding(0, dp(14), 0, 0)
+        minHeight = dp(48)
+        setPadding(0, dp(6), 0, 0)
     }
 
     private fun spinner(items: List<String>) = Spinner(this).apply {
         adapter = ArrayAdapter(context, android.R.layout.simple_spinner_dropdown_item, items)
-        background = rounded(ink, 4, line)
+        background = pressable(ink, 10, line)
+        minimumHeight = dp(48)
         setPadding(dp(4), dp(2), dp(4), dp(2))
         onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) {
@@ -676,4 +947,58 @@ class MainActivity : Activity() {
             override fun onNothingSelected(p: AdapterView<*>?) {}
         }
     }
+}
+
+/**
+ * A small drawn icon (the app has no icon font or image files): [draw] paints
+ * in a 24×24 box with a round-ended 1.8 line, scaled to the view less its
+ * padding.
+ */
+private class Glyph(context: Context, color: Int, private val draw: (Canvas, Paint) -> Unit) : View(context) {
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        this.color = color
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+
+    override fun onDraw(c: Canvas) {
+        val w = width - paddingLeft - paddingRight
+        val h = height - paddingTop - paddingBottom
+        val s = minOf(w, h) / 24f
+        c.save()
+        c.translate(paddingLeft + (w - 24 * s) / 2, paddingTop + (h - 24 * s) / 2)
+        c.scale(s, s)
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = 1.8f
+        draw(c, paint)
+        c.restore()
+    }
+}
+
+/** A screen on its stand. */
+private val MONITOR = { c: Canvas, p: Paint ->
+    c.drawRoundRect(3f, 4.5f, 21f, 16.5f, 2f, 2f, p)
+    c.drawLine(12f, 16.5f, 12f, 19.5f, p)
+    c.drawLine(8f, 19.5f, 16f, 19.5f, p)
+}
+
+/** Three dots, one over the other: more. */
+private val DOTS = { c: Canvas, p: Paint ->
+    p.style = Paint.Style.FILL
+    for (y in listOf(6f, 12f, 18f)) c.drawCircle(12f, y, 1.6f, p)
+}
+
+/** An arrowhead pointing down (turned to point up when what's under it is open). */
+private val CHEVRON = { c: Canvas, p: Paint ->
+    c.drawLine(7f, 10f, 12f, 15f, p)
+    c.drawLine(12f, 15f, 17f, 10f, p)
+}
+
+/** The io mark: a bar and a ring (as the app's icon). */
+private val MARK = { c: Canvas, p: Paint ->
+    p.style = Paint.Style.FILL
+    c.drawRoundRect(4.5f, 5f, 8.3f, 19f, 0.6f, 0.6f, p)
+    p.style = Paint.Style.STROKE
+    p.strokeWidth = 3.4f
+    c.drawCircle(15.6f, 12f, 4.9f, p)
 }

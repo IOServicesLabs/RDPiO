@@ -2462,11 +2462,15 @@ pub fn run_decode_loop<F: FrameSink, R: GfxRenderer>(
 /// of opening the physical webcam, which the SlimCore engine needs exclusive.
 #[cfg(any(windows, target_os = "android"))]
 fn start_cam_capture(slimcore: bool, media: rdp_channels::camera::MediaType) -> crate::mf_camera::MfCamera {
+    // (SlimCore is the Windows client's: the Android app has no plugin to
+    // host, and its camera has no black-frame stand-in.)
+    #[cfg(windows)]
     if slimcore {
-        crate::mf_camera::MfCamera::start_on_demand_black(media)
-    } else {
-        crate::mf_camera::MfCamera::start_on_demand(0, media)
+        return crate::mf_camera::MfCamera::start_on_demand_black(media);
     }
+    #[cfg(not(windows))]
+    let _ = slimcore;
+    crate::mf_camera::MfCamera::start_on_demand(0, media)
 }
 
 /// Like [`run_session`], but also drives the RDPGFX dynamic channel: it demuxes
@@ -2530,7 +2534,10 @@ pub fn run_graphics_session<S: Read + Write, F: FrameSink>(
     // MF open on our side fails its video stage (code=5) — but the devices must
     // still show up in the VM (Teams' picker matches against them), so they are
     // advertised and stream black frames without touching the hardware.
+    #[cfg(windows)]
     let slimcore_cam = crate::teams_slimcore::plugin_active();
+    #[cfg(not(windows))]
+    let slimcore_cam = false;
     let cameras = crate::mf_camera::MfCamera::enumerate();
     if slimcore_cam && !cameras.is_empty() {
         tracing::info!(

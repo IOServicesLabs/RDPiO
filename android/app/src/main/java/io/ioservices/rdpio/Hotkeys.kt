@@ -6,10 +6,16 @@ package io.ioservices.rdpio
  * (the keys themselves are handled in StreamActivity.handleKey).
  */
 object Hotkeys {
-    /** The full list, for the connect screen. */
-    const val ALL =
-        "Keyboard: Ctrl+Shift+M locks the mouse (games), Ctrl+Shift+O game/office, Ctrl+Shift+S stats, " +
-            "Ctrl+Shift+Tab switch session, Ctrl+Shift+Q disconnect, Shift+Esc the menu, Ctrl+Alt+End = Ctrl+Alt+Del."
+    /** The full list, for the connect screen: the keys, and what they do. */
+    val LIST = listOf(
+        "Ctrl+Shift+M" to "Lock the mouse (games)",
+        "Ctrl+Shift+O" to "Game mode / office mode",
+        "Ctrl+Shift+S" to "Stats",
+        "Ctrl+Shift+Tab" to "Switch session",
+        "Ctrl+Shift+Q" to "Disconnect",
+        "Shift+Esc" to "The menu",
+        "Ctrl+Alt+End" to "Ctrl+Alt+Del on the PC",
+    )
 
     /** The short reminder shown over a starting stream. */
     const val REMINDER =

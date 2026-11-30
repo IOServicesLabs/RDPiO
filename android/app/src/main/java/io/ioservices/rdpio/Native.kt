@@ -45,6 +45,8 @@ object Native {
     @JvmStatic external fun wheel(delta: Int, horizontal: Boolean)
     /** A finger as Windows touch: phase 0 down, 1 move, 2 up, 3 cancel; x, y 0..65535. */
     @JvmStatic external fun touch(id: Int, phase: Int, x: Int, y: Int)
+    /** The fingers of one event together: [count] of them in [fingers], (id, phase, x, y) each. */
+    @JvmStatic external fun touches(fingers: IntArray, count: Int)
     @JvmStatic external fun ctrlAltDel()
     @JvmStatic external fun releaseAll()
 

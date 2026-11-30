@@ -93,7 +93,7 @@ mod udp;
 
 use std::sync::{Arc, Mutex};
 
-use jni::objects::{JByteArray, JClass, JObject, JString};
+use jni::objects::{JByteArray, JClass, JIntArray, JObject, JString};
 use jni::sys::{jboolean, jbyteArray, jint, jstring, JNI_TRUE};
 use jni::JNIEnv;
 use rdp_hyper::input::InputEvent;
@@ -449,6 +449,40 @@ pub extern "system" fn Java_io_ioservices_rdpio_Native_touch(_env: JNIEnv, _clas
     };
     if let Some(c) = current() {
         c.input([InputEvent::Touch { id: id.clamp(0, 255) as u8, phase, x: x.clamp(0, 65535) as u16, y: y.clamp(0, 65535) as u16 }]);
+    }
+}
+
+/// The fingers of one touch-screen event, together: `count` of them in
+/// `fingers`, four numbers each (id, phase, x, y, as [`Java_io_ioservices_rdpio_Native_touch`]).
+/// Queued as one, they leave in one packet, and the PC gives them to Windows
+/// in one frame: two fingers moving together stay the distance apart they
+/// are. (A call a finger sent the first one's move at once and the second's a
+/// millisecond later, in a packet and a frame of its own: a two-finger scroll
+/// read as a pinch opening and closing.)
+#[no_mangle]
+pub extern "system" fn Java_io_ioservices_rdpio_Native_touches(env: JNIEnv, _class: JClass, fingers: JIntArray, count: jint) {
+    use rdp_hyper::input::TouchPhase;
+    /// More fingers than a hand of hands: the rest are left out.
+    const MOST: usize = 16;
+    let mut raw = [0 as jint; MOST * 4];
+    let have = env.get_array_length(&fingers).unwrap_or(0).max(0) as usize / 4;
+    let n = (count.max(0) as usize).min(MOST).min(have);
+    if n == 0 || env.get_int_array_region(&fingers, 0, &mut raw[..n * 4]).is_err() {
+        return;
+    }
+    let events = raw[..n * 4].chunks_exact(4).map(|f| InputEvent::Touch {
+        id: f[0].clamp(0, 255) as u8,
+        phase: match f[1] {
+            0 => TouchPhase::Down,
+            1 => TouchPhase::Move,
+            2 => TouchPhase::Up,
+            _ => TouchPhase::Cancel,
+        },
+        x: f[2].clamp(0, 65535) as u16,
+        y: f[3].clamp(0, 65535) as u16,
+    });
+    if let Some(c) = current() {
+        c.input(events.collect::<Vec<_>>());
     }
 }
 
