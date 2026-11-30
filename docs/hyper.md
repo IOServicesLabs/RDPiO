@@ -323,11 +323,26 @@ vblank — on a G-Sync/FreeSync display that also means no tearing).
 
 Picture (H.264/HEVC), game audio (Opus), microphone (only while a host app
 listens, like RDP), camera (only while a host app uses it), keyboard and mouse
-(incl. relative mouse), the host's
+(incl. relative mouse), a touch screen's fingers, the host's
 cursor shape, clipboard text, images and files (both ways, up to 4 GB),
 resolution changes, and monitor consolidation. If the network drops, the
 client reconnects by itself and the host keeps the session unlocked for 20 s;
 closing the window locks the host immediately.
+
+Fingers on a touch screen are Windows touch on the host, every finger as
+itself: tap, flick to scroll, press and hold, pinch, rotate and the host's
+edge swipes, from a Windows laptop as from the Android app. The fingers of
+one moment reach Windows together, as a touch screen reports them. To see
+them, turn on the host's Touch indicator (Settings → Accessibility → Mouse
+pointer and touch): a circle a finger. A pen stays a mouse. A host that
+takes no touch (before 0.3.0; before 0.4.4 when the stream starts from a
+Remote Desktop session) gets the first finger as a mouse; so does any host
+with `touch=0` in the client's `%PUBLIC%\rdpio-hyper-switches.txt` (read
+when a stream starts), and a Windows client before 0.4.4 sends nothing
+else. Windows 11's own three- and four-finger gestures and edge swipes on
+the client go to the client's Windows before rdpio sees them (Settings →
+Bluetooth & devices → Touch turns them off). A frame Windows won't take is
+in the host's log as `Windows refused a touch frame`.
 
 File copies go as fast as the network carries them: the bar is RDP's
 (250 MB over a Wi-Fi LAN in 15 s), and anything slower is a bug. On a LAN

@@ -514,6 +514,8 @@ fn serve_client(channel: Channel, opts: &HostOptions, elevated: bool) -> Result<
             height: stream_h,
             fps: target_fps,
             codec: codec.name().into(),
+            // A touch screen's fingers become Windows touch here.
+            touch: true,
         }
         .to_bytes(),
     );
@@ -3447,8 +3449,22 @@ fn inject(events: &[InputEvent], _desktop: (u32, u32), owner: u64) {
             ki: KEYBDINPUT { wVk: VIRTUAL_KEY(0), wScan: scan, dwFlags: flags, time: 0, dwExtraInfo: 0 },
         },
     };
-    for ev in events {
-        match *ev {
+    for step in injections(events) {
+        let ev = match step {
+            Injection::Other(ev) => ev,
+            Injection::Touch(fingers) => {
+                // In order with the mouse and keys before it.
+                if !inputs.is_empty() {
+                    unsafe {
+                        SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+                    }
+                    inputs.clear();
+                }
+                crate::hyper_touch::apply_frame(owner, &fingers);
+                continue;
+            }
+        };
+        match ev {
             InputEvent::Key { scancode, extended, down } => {
                 let mut f = KEYEVENTF_SCANCODE;
                 if extended {
@@ -3492,22 +3508,68 @@ fn inject(events: &[InputEvent], _desktop: (u32, u32), owner: u64) {
                 inputs.push(mouse(0, 0, delta as i32, flags));
             }
             InputEvent::SecureAttention => send_sas(),
-            InputEvent::Touch { id, phase, x, y } => {
-                // In order with the mouse and keys before it.
-                if !inputs.is_empty() {
-                    unsafe {
-                        SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
-                    }
-                    inputs.clear();
-                }
-                crate::hyper_touch::apply(owner, id, phase, x, y);
-            }
+            // (Gathered into frames: `Injection::Touch`.)
+            InputEvent::Touch { .. } => {}
         }
     }
     if !inputs.is_empty() {
         unsafe {
             SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
         }
+    }
+}
+
+/// A finger's event as `hyper_touch` takes it: id, phase, position.
+type Finger = (u8, rdp_hyper::input::TouchPhase, u16, u16);
+
+/// What [`inject`] does next: a frame of touch, or one other event.
+#[derive(Debug, PartialEq)]
+enum Injection {
+    /// The fingers of one moment, one event each.
+    Touch(Vec<Finger>),
+    Other(InputEvent),
+}
+
+/// `events` in order, with the fingers that follow one another gathered into
+/// touch frames: Windows gets the fingers of one moment in one frame, as a
+/// touch screen reports them (each finger in a frame of its own shows the
+/// others standing still: two fingers moving together would spread and close
+/// with every step). The client sends an event a finger a moment, so a frame
+/// is over when a finger comes up again (see [`starts_new_frame`]), or
+/// something that isn't a finger does.
+fn injections(events: &[InputEvent]) -> Vec<Injection> {
+    let mut out = Vec::with_capacity(events.len());
+    for &ev in events {
+        let InputEvent::Touch { id, phase, x, y } = ev else {
+            out.push(Injection::Other(ev));
+            continue;
+        };
+        if let Some(Injection::Touch(frame)) = out.last_mut() {
+            if !starts_new_frame(frame, id, phase) {
+                match frame.iter_mut().find(|f| f.0 == id) {
+                    Some(f) => *f = (id, phase, x, y),
+                    None => frame.push((id, phase, x, y)),
+                }
+                continue;
+            }
+        }
+        out.push(Injection::Touch(vec![(id, phase, x, y)]));
+    }
+    out
+}
+
+/// Whether a finger's event is of a later moment than `frame`'s.
+fn starts_new_frame(frame: &[Finger], id: u8, phase: rdp_hyper::input::TouchPhase) -> bool {
+    use rdp_hyper::input::TouchPhase::{Cancel, Down, Move, Up};
+    match frame.iter().find(|f| f.0 == id) {
+        // A finger's later move replaces its earlier one (moves that waited on
+        // the way come as a run: the finger goes to where it is now, not
+        // through every place it was, each a frame of no time at all).
+        // Anything else it does comes after what it did.
+        Some(f) => !(f.1 == Move && phase == Move),
+        // A finger landing takes the lowest free contact: not one a finger of
+        // this frame is still lifting from.
+        None => phase == Down && frame.iter().any(|f| matches!(f.1, Up | Cancel)),
     }
 }
 
@@ -4450,6 +4512,42 @@ mod tests {
         assert_eq!(fit_within((1920, 1080), (1920, 1080)), None);
         assert_eq!(fit_within((2560, 1440), (0, 0)), None);
         assert_eq!(fit_within((0, 0), (1920, 1080)), None);
+    }
+
+    /// The fingers of one moment reach Windows in one frame; a frame ends
+    /// where the next moment starts.
+    #[test]
+    fn fingers_are_gathered_into_the_frames_of_their_moments() {
+        use rdp_hyper::input::TouchPhase::{Cancel, Down, Move, Up};
+        let t = |id, phase, x| InputEvent::Touch { id, phase, x, y: 0 };
+        let f = |id, phase, x| (id, phase, x, 0u16);
+        let touch = |fingers: &[Finger]| Injection::Touch(fingers.to_vec());
+        let key = InputEvent::Key { scancode: 0x1e, extended: false, down: true };
+
+        // Two fingers landing, then moving together: a frame each.
+        assert_eq!(
+            injections(&[t(0, Down, 1), t(1, Down, 9), t(0, Move, 2), t(1, Move, 8)]),
+            [touch(&[f(0, Down, 1), f(1, Down, 9)]), touch(&[f(0, Move, 2), f(1, Move, 8)])]
+        );
+        // Moving together twice in one packet (the first waited on the way):
+        // both go to where they are now, together.
+        assert_eq!(injections(&[t(0, Move, 2), t(1, Move, 8), t(0, Move, 3), t(1, Move, 7)]), [touch(&[f(0, Move, 3), f(1, Move, 7)])]);
+        // One finger's moves that waited on the way: where it is now.
+        assert_eq!(injections(&[t(0, Move, 2), t(0, Move, 3), t(0, Move, 4)]), [touch(&[f(0, Move, 4)])]);
+        // A move, then the lift: the lift is a frame after (it lifts where
+        // the move put it).
+        assert_eq!(injections(&[t(0, Move, 2), t(0, Up, 2)]), [touch(&[f(0, Move, 2)]), touch(&[f(0, Up, 2)])]);
+        // Lifting and landing again within a packet: a tap each.
+        assert_eq!(injections(&[t(0, Up, 2), t(0, Down, 5), t(0, Up, 5)]), [touch(&[f(0, Up, 2)]), touch(&[f(0, Down, 5)]), touch(&[f(0, Up, 5)])]);
+        // Another finger landing as one lifts: after the lift (its contact
+        // would be the one just given up); another lifting or moving: with it.
+        assert_eq!(injections(&[t(0, Up, 2), t(1, Down, 5)]), [touch(&[f(0, Up, 2)]), touch(&[f(1, Down, 5)])]);
+        assert_eq!(injections(&[t(0, Cancel, 0), t(1, Cancel, 0)]), [touch(&[f(0, Cancel, 0), f(1, Cancel, 0)])]);
+        assert_eq!(injections(&[t(0, Up, 2), t(1, Move, 5)]), [touch(&[f(0, Up, 2), f(1, Move, 5)])]);
+        // A key between two fingers keeps its place.
+        assert_eq!(injections(&[t(0, Down, 1), key, t(1, Down, 9)]), [touch(&[f(0, Down, 1)]), Injection::Other(key), touch(&[f(1, Down, 9)])]);
+        assert_eq!(injections(&[key]), [Injection::Other(key)]);
+        assert!(injections(&[]).is_empty());
     }
 
     /// This session's record reads back right (the lock and the crash marker

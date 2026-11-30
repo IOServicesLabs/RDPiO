@@ -18,7 +18,7 @@ use rdp_gpu::h264::H264GpuDecoder;
 use rdp_gpu::Renderer;
 use rdp_graphics::redirect::DvcRedirector;
 use rdp_hyper::control::{self, Control, Feedback, Handshake, CHANNEL_NAME, PROTOCOL};
-use rdp_hyper::input::{InputEvent, InputSender};
+use rdp_hyper::input::{InputEvent, InputSender, TouchPhase};
 use rdp_hyper::video::{Event, FrameBuffers, Reassembler};
 use rdp_hyper::wire::{Direction, Kind, Session};
 
@@ -43,6 +43,8 @@ pub struct Link {
     host_app: String,
     /// The host's local addresses (see `rdp_hyper::lan`).
     lan: Vec<String>,
+    /// The host injects fingers as Windows touch (see [`Fingers`]).
+    touch: bool,
 }
 
 /// This process downloaded an update (installed when it ends).
@@ -143,7 +145,7 @@ impl DvcRedirector for HyperRedirector {
 
     fn on_data(&mut self, _channel_id: u32, message: &[u8]) {
         match Handshake::parse(message) {
-            Some(Handshake::HostOffer { protocol, port, key, width, height, fps, codec }) => {
+            Some(Handshake::HostOffer { protocol, port, key, width, height, fps, codec, touch }) => {
                 let Some(key) = control::decode_key(&key) else {
                     tracing::warn!("Hyper offer carried a bad key");
                     return;
@@ -155,7 +157,7 @@ impl DvcRedirector for HyperRedirector {
                 let _ = std::thread::Builder::new().name("hyper-probe".into()).spawn(move || {
                     match probe(host, &key) {
                         Ok((socket, send, recv)) => {
-                            *LINK.lock().unwrap() = Some(Link { socket, send, recv, size: (width, height), fps, codec, update: false, update_only: false, host_app: String::new(), lan: Vec::new() });
+                            *LINK.lock().unwrap() = Some(Link { socket, send, recv, size: (width, height), fps, codec, update: false, update_only: false, host_app: String::new(), lan: Vec::new(), touch });
                             outbound.lock().unwrap().push(Handshake::ClientReady.to_bytes());
                             // (The session worker sleeps until there's something to send.)
                             crate::net_wait::worker_wake::signal();
@@ -382,6 +384,15 @@ pub fn run(window: &Window, renderer: &mut Renderer, link: Link) -> Result<Ended
     // Win, Alt+Tab and the like reach the host while the stream is in front
     // (Ctrl+Shift+K gives them to this PC; Ctrl+Alt+Del always stays here).
     let _keys = crate::window::SystemKeysFollowCapture::on();
+    // Fingers on this PC's touch screen are Windows touch on the host where
+    // it takes them: every finger, not the mouse Windows makes of the first
+    // (`touch=0` in the switches file: that mouse, as before). Chosen once a
+    // stream: changed under a finger, a click's press would go one way and
+    // its release the other.
+    let touch_on = link.touch && crate::host_ab::ab("touch", true);
+    let _touch = crate::window::HyperTouchRoute::on(touch_on);
+    let mut fingers = Fingers::default();
+    let mut finger_told = false;
     // Present the moment a frame is decoded; waiting for vblank costs up to a
     // refresh interval and blocks the loop that also sends input.
     renderer.set_low_latency(!VSYNC.load(Ordering::Relaxed));
@@ -748,7 +759,25 @@ pub fn run(window: &Window, renderer: &mut Renderer, link: Link) -> Result<Ended
                 for ev in held.release_all() {
                     input.push(ev);
                 }
+                // (And the fingers: their lifts may go to the other window too.)
+                for ev in fingers.cancel_all() {
+                    input.push(ev);
+                }
                 sas_end = false;
+                continue;
+            }
+            if let RawInput::Touch { id, x, y, phase } = r {
+                // (Not as touch: Windows' mouse copy of the finger is what
+                // goes, through `map_input` like any mouse.)
+                if touch_on {
+                    for ev in fingers.event(id, phase, x, y, view) {
+                        if !finger_told {
+                            finger_told = true;
+                            tracing::info!("a finger on the touch screen: fingers go to the host as Windows touch");
+                        }
+                        input.push(ev);
+                    }
+                }
                 continue;
             }
             for ev in map_input(r, view) {
@@ -2140,11 +2169,10 @@ const VIEW_SETTLE: Duration = Duration::from_millis(800);
 /// the part of the window that shows the stream (`(x, y, w, h)`: all of it,
 /// or less when the picture keeps its shape in a window of another); the bars
 /// around it clamp to its edges.
-fn map_input(raw: RawInput, (vx, vy, vw, vh): (u32, u32, u32, u32)) -> Vec<InputEvent> {
-    let (vw, vh) = (vw.max(1), vh.max(1));
-    let abs = |x: i32, y: i32| InputEvent::MouseAbs {
-        x: ((x - vx as i32).clamp(0, vw as i32 - 1) as u64 * 65535 / (vw.max(2) - 1) as u64) as u16,
-        y: ((y - vy as i32).clamp(0, vh as i32 - 1) as u64 * 65535 / (vh.max(2) - 1) as u64) as u16,
+fn map_input(raw: RawInput, view: (u32, u32, u32, u32)) -> Vec<InputEvent> {
+    let abs = |x: i32, y: i32| {
+        let (x, y) = norm(x, y, view);
+        InputEvent::MouseAbs { x, y }
     };
     let capture = crate::window::capture_mode();
     match raw {
@@ -2165,7 +2193,85 @@ fn map_input(raw: RawInput, (vx, vy, vw, vh): (u32, u32, u32, u32)) -> Vec<Input
         }
         RawInput::MouseWheel { delta } => vec![InputEvent::Wheel { delta, horizontal: false }],
         RawInput::MouseHWheel { delta } => vec![InputEvent::Wheel { delta, horizontal: true }],
+        // (Fingers go through `Fingers`, in `run`, where the host takes touch.)
         RawInput::SyncLockKeys { .. } | RawInput::Touch { .. } | RawInput::FocusLost => Vec::new(),
+    }
+}
+
+/// A position in the window (client pixels) as a stream position: 0..=65535
+/// across `view`, the part of the window that shows the stream; outside it,
+/// its nearest edge.
+fn norm(x: i32, y: i32, (vx, vy, vw, vh): (u32, u32, u32, u32)) -> (u16, u16) {
+    let (vw, vh) = (vw.max(1), vh.max(1));
+    (
+        ((x - vx as i32).clamp(0, vw as i32 - 1) as u64 * 65535 / (vw.max(2) - 1) as u64) as u16,
+        ((y - vy as i32).clamp(0, vh as i32 - 1) as u64 * 65535 / (vh.max(2) - 1) as u64) as u16,
+    )
+}
+
+/// Most fingers at once: what the host injects (`hyper_touch`), and what
+/// Windows' own touch screens report.
+const MAX_FINGERS: u8 = 10;
+
+/// The fingers on this PC's touch screen, as the host's Windows touch
+/// ([`InputEvent::Touch`]): each keeps a small number of its own from the
+/// moment it lands until it lifts, whatever Windows calls it.
+///
+/// Only the client keeps these (not [`Held`], which the host's receive loop
+/// uses too): the host lifts a stream's fingers itself when the stream ends.
+#[derive(Default)]
+struct Fingers {
+    /// Windows' id of a finger that is down → its number on the host, and
+    /// where the host last heard it was.
+    down: std::collections::HashMap<u32, (u8, (u16, u16))>,
+}
+
+impl Fingers {
+    /// What to send for one contact of a `WM_TOUCH` message ([`RawInput::Touch`]:
+    /// `phase` 0 landed, 1 lifted, else moved or resting; `x`, `y` in the
+    /// window). Nothing for a finger that rests where it was (Windows repeats
+    /// those; the host keeps a resting finger alive itself), for one the host
+    /// never heard land (down before the stream, or let go by
+    /// [`Self::cancel_all`]), or for one finger too many.
+    fn event(&mut self, id: u32, phase: u8, x: i32, y: i32, view: (u32, u32, u32, u32)) -> Vec<InputEvent> {
+        let at = norm(x, y, view);
+        let touch = |slot: u8, phase: TouchPhase| InputEvent::Touch { id: slot, phase, x: at.0, y: at.1 };
+        match phase {
+            0 => {
+                // (A finger landing that never lifted: its lift went missing.
+                // It lands again under its number, and the host lifts the old
+                // one first.)
+                let known = self.down.get(&id).map(|&(slot, _)| slot);
+                let Some(slot) = known.or_else(|| (0..MAX_FINGERS).find(|s| self.down.values().all(|(used, _)| used != s))) else {
+                    return Vec::new();
+                };
+                self.down.insert(id, (slot, at));
+                vec![touch(slot, TouchPhase::Down)]
+            }
+            1 => match self.down.remove(&id) {
+                // (Lifted somewhere new: there first. The host lifts a finger
+                // where it last was.)
+                Some((slot, last)) if last != at => vec![touch(slot, TouchPhase::Move), touch(slot, TouchPhase::Up)],
+                Some((slot, _)) => vec![touch(slot, TouchPhase::Up)],
+                None => Vec::new(),
+            },
+            _ => match self.down.get_mut(&id) {
+                Some((slot, last)) if *last != at => {
+                    *last = at;
+                    vec![touch(*slot, TouchPhase::Move)]
+                }
+                _ => Vec::new(),
+            },
+        }
+    }
+
+    /// Let go of every finger without a tap (the window lost the focus: their
+    /// lifts may go elsewhere). What they do next is ignored until they land
+    /// again.
+    fn cancel_all(&mut self) -> Vec<InputEvent> {
+        let mut slots: Vec<u8> = std::mem::take(&mut self.down).into_values().map(|(slot, _)| slot).collect();
+        slots.sort_unstable();
+        slots.into_iter().map(|id| InputEvent::Touch { id, phase: TouchPhase::Cancel, x: 0, y: 0 }).collect()
     }
 }
 
@@ -2501,6 +2607,7 @@ fn connect_with_secret(host: SocketAddr, secret: &[u8; 32], want: rdp_hyper::aut
                             update_only: true,
                             host_app: offer.app,
                             lan: offer.lan,
+                            touch: false,
                         });
                     }
                     let (min, max) = crate::updater::protocols();
@@ -2524,6 +2631,7 @@ fn connect_with_secret(host: SocketAddr, secret: &[u8; 32], want: rdp_hyper::aut
                             update_only: false,
                             host_app: offer.app,
                             lan: offer.lan,
+                            touch: offer.touch,
                         }),
                         Err(_) => Err("wrong Hyper password".into()),
                     };
@@ -3360,6 +3468,70 @@ mod tests {
         assert_eq!(at(1128, 1503).1, 65535, "the bottom bar is the bottom edge");
         // The whole window, as before, when nothing is kept.
         assert_eq!(super::map_input(RawInput::MouseMove { x: 99, y: 0 }, (0, 0, 100, 100)), vec![InputEvent::MouseAbs { x: 65535, y: 0 }]);
+    }
+
+    /// Fingers on the touch screen: each its own contact on the host from
+    /// landing to lifting, whatever Windows calls it.
+    #[test]
+    fn each_finger_is_a_contact_of_its_own() {
+        use super::{Fingers, TouchPhase};
+        const VIEW: (u32, u32, u32, u32) = (0, 0, 101, 101);
+        // (A 101-pixel view: pixel n is n * 65535 / 100.)
+        let t = |id, phase, px: u32| InputEvent::Touch { id, phase, x: (px * 65535 / 100) as u16, y: 0 };
+        let mut f = Fingers::default();
+        // Windows' ids are anything; the host gets 0 and 1.
+        assert_eq!(f.event(4071, 0, 10, 0, VIEW), [t(0, TouchPhase::Down, 10)]);
+        assert_eq!(f.event(4072, 0, 90, 0, VIEW), [t(1, TouchPhase::Down, 90)]);
+        // Spreading apart: each moves as itself.
+        assert_eq!(f.event(4071, 2, 5, 0, VIEW), [t(0, TouchPhase::Move, 5)]);
+        assert_eq!(f.event(4072, 2, 95, 0, VIEW), [t(1, TouchPhase::Move, 95)]);
+        // Resting (Windows says "moved" again, to the same place): nothing.
+        assert!(f.event(4071, 2, 5, 0, VIEW).is_empty());
+        // The first lifts where it is; a third lands and takes its number.
+        assert_eq!(f.event(4071, 1, 5, 0, VIEW), [t(0, TouchPhase::Up, 5)]);
+        assert_eq!(f.event(4099, 0, 50, 0, VIEW), [t(0, TouchPhase::Down, 50)]);
+        // Lifted somewhere it hadn't been told to be: there first.
+        assert_eq!(f.event(4072, 1, 96, 0, VIEW), [t(1, TouchPhase::Move, 96), t(1, TouchPhase::Up, 96)]);
+        // A finger the host never heard land does nothing.
+        assert!(f.event(1, 2, 7, 0, VIEW).is_empty());
+        assert!(f.event(1, 1, 7, 0, VIEW).is_empty());
+        // Landing again without having lifted (the lift went missing): the
+        // same number.
+        assert_eq!(f.event(4099, 0, 60, 0, VIEW), [t(0, TouchPhase::Down, 60)]);
+
+        // The focus goes: every finger is let go, in order, and what they do
+        // after that is nobody's until they land again.
+        assert_eq!(f.event(5000, 0, 20, 0, VIEW), [t(1, TouchPhase::Down, 20)]);
+        let cancel = |id| InputEvent::Touch { id, phase: TouchPhase::Cancel, x: 0, y: 0 };
+        assert_eq!(f.cancel_all(), [cancel(0), cancel(1)]);
+        assert!(f.cancel_all().is_empty());
+        assert!(f.event(5000, 2, 30, 0, VIEW).is_empty());
+        assert!(f.event(5000, 1, 30, 0, VIEW).is_empty());
+        assert_eq!(f.event(5000, 0, 30, 0, VIEW), [t(0, TouchPhase::Down, 30)]);
+
+        // Ten fingers, and one too many.
+        let mut f = Fingers::default();
+        for id in 0..10u32 {
+            assert_eq!(f.event(100 + id, 0, id as i32, 0, VIEW), [t(id as u8, TouchPhase::Down, id)]);
+        }
+        assert!(f.event(200, 0, 50, 0, VIEW).is_empty());
+        assert!(f.event(200, 2, 51, 0, VIEW).is_empty());
+        assert!(f.event(200, 1, 51, 0, VIEW).is_empty());
+        assert_eq!(f.event(103, 2, 40, 0, VIEW), [t(3, TouchPhase::Move, 40)]);
+    }
+
+    /// A finger lands where the mouse would, in a letterboxed picture too; and
+    /// without a host that takes touch, fingers are nothing here (Windows'
+    /// mouse copy of the first one is what goes).
+    #[test]
+    fn a_finger_lands_where_the_pointer_would() {
+        use super::{Fingers, RawInput, TouchPhase};
+        let view = rdp_gpu::fit_rect((2256, 1268), (2256, 1504));
+        for (x, y) in [(0, 118), (2255, 118 + 1267), (1128, 0), (1128, 1503), (700, 900)] {
+            let [InputEvent::MouseAbs { x: mx, y: my }] = super::map_input(RawInput::MouseMove { x, y }, view)[..] else { panic!() };
+            assert_eq!(Fingers::default().event(1, 0, x, y, view), [InputEvent::Touch { id: 0, phase: TouchPhase::Down, x: mx, y: my }]);
+        }
+        assert!(super::map_input(RawInput::Touch { id: 1, x: 5, y: 5, phase: 0 }, view).is_empty());
     }
 
     /// The Direct3D 12 renderer: uploads in one frame each land intact — rows

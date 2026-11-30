@@ -37,6 +37,10 @@ pub enum Handshake {
         height: u32,
         fps: u32,
         codec: String,
+        /// The host injects the client's fingers as Windows touch
+        /// ([`crate::input::InputEvent::Touch`]); an older host leaves it out.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        touch: bool,
     },
     /// Host → client: Hyper isn't available; stay on plain RDP.
     HostDecline { reason: String },
@@ -395,11 +399,15 @@ mod tests {
             height: 1440,
             fps: 120,
             codec: "h264".into(),
+            touch: true,
         };
         let back = Handshake::parse(&m.to_bytes()).unwrap();
         assert_eq!(back, m);
         let Handshake::HostOffer { key: k, .. } = back else { unreachable!() };
         assert_eq!(decode_key(&k), Some(key));
+        // An older host's offer says nothing about touch: fingers stay a mouse.
+        let old = br#"{"type":"host_offer","protocol":3,"port":1,"key":"","width":1,"height":1,"fps":60,"codec":"h264"}"#;
+        assert!(matches!(Handshake::parse(old), Some(Handshake::HostOffer { touch: false, .. })));
         assert_eq!(Handshake::parse(br#"{"type":"client_ready"}"#), Some(Handshake::ClientReady));
         assert_eq!(Handshake::parse(b"nonsense"), None);
     }

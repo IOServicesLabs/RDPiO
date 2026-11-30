@@ -7,7 +7,7 @@
 //! comes when we support multiple monitors.
 
 use core::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::core::{w, BOOL, PCWSTR};
@@ -28,7 +28,7 @@ use windows::Win32::UI::Input::{
 };
 use windows::Win32::UI::Input::Touch::{
     CloseTouchInputHandle, GetTouchInputInfo, RegisterTouchWindow, HTOUCHINPUT, TOUCHINPUT,
-    TOUCHEVENTF_DOWN, TOUCHEVENTF_MOVE, TOUCHEVENTF_UP,
+    TOUCHEVENTF_DOWN, TOUCHEVENTF_MOVE, TOUCHEVENTF_PEN, TOUCHEVENTF_UP,
 };
 use windows::Win32::System::DataExchange::{
     AddClipboardFormatListener, CloseClipboard, OpenClipboard,
@@ -158,6 +158,42 @@ impl SystemKeysFollowCapture {
 impl Drop for SystemKeysFollowCapture {
     fn drop(&mut self) {
         SYSTEM_KEYS_NEED_CAPTURE.store(self.0, Ordering::SeqCst);
+    }
+}
+
+/// Where a finger on this PC's touch screen goes. Windows hands each finger
+/// over twice: as `WM_TOUCH`, and the first finger again as mouse messages
+/// (even when `WM_TOUCH` is handled). Whichever way reaches the remote side
+/// as touch, the mouse copy must not follow it.
+///
+/// - [`TOUCH_VIA_RDP`] (no Hyper stream): the RDP session decides, by whether
+///   its touch channel is live (`session::rdpei_active`).
+/// - [`TOUCH_VIA_HYPER`]: a Hyper stream sends fingers as touch; their mouse
+///   copies are dropped.
+/// - [`TOUCH_AS_MOUSE`]: a Hyper stream whose host takes no touch (or the
+///   `touch` switch is off): the mouse copy is all there is, and is kept.
+///
+/// A Hyper stream owns the choice while it runs: the RDP session's flag is
+/// stale once the session has handed over.
+static TOUCH_ROUTE: AtomicU8 = AtomicU8::new(TOUCH_VIA_RDP);
+const TOUCH_VIA_RDP: u8 = 0;
+const TOUCH_VIA_HYPER: u8 = 1;
+const TOUCH_AS_MOUSE: u8 = 2;
+
+/// While alive (a Hyper stream), fingers go the stream's way (see
+/// [`TOUCH_ROUTE`]): as Windows touch when `as_touch`, else as the mouse
+/// Windows makes of them.
+pub struct HyperTouchRoute(u8);
+
+impl HyperTouchRoute {
+    pub fn on(as_touch: bool) -> Self {
+        Self(TOUCH_ROUTE.swap(if as_touch { TOUCH_VIA_HYPER } else { TOUCH_AS_MOUSE }, Ordering::SeqCst))
+    }
+}
+
+impl Drop for HyperTouchRoute {
+    fn drop(&mut self) {
+        TOUCH_ROUTE.store(self.0, Ordering::SeqCst);
     }
 }
 
@@ -1168,14 +1204,32 @@ unsafe fn window_offset(hwnd: HWND) -> (i32, i32) {
     (((v >> 32) & 0xffff_ffff) as i32, (v & 0xffff_ffff) as i32)
 }
 
-/// Whether the mouse message being processed was synthesized from touch/pen
-/// (documented signature in the message extra info: upper 24 bits 0xFF5157).
-/// Only meaningful while handling the message on its own thread.
-unsafe fn promoted_from_touch() -> bool {
+/// Whether the mouse message being processed is Windows' copy of a finger (or
+/// pen) that already goes to the remote side as touch (see [`TOUCH_ROUTE`]),
+/// so must not go again as a mouse. Synthesized messages carry a documented
+/// signature in the message extra info (upper 24 bits 0xFF5157). Only
+/// meaningful while handling the message on its own thread.
+unsafe fn promoted_and_sent_as_touch() -> bool {
+    let extra = windows::Win32::UI::WindowsAndMessaging::GetMessageExtraInfo();
+    sent_as_touch(extra.0 as u32, TOUCH_ROUTE.load(Ordering::Relaxed), crate::session::rdpei_active())
+}
+
+/// [`promoted_and_sent_as_touch`] for a message's extra info, the route and
+/// whether the RDP session's touch channel is live.
+fn sent_as_touch(extra: u32, route: u8, rdpei: bool) -> bool {
     const MI_WP_SIGNATURE: u32 = 0xFF51_5700;
     const SIGNATURE_MASK: u32 = 0xFFFF_FF00;
-    let extra = windows::Win32::UI::WindowsAndMessaging::GetMessageExtraInfo();
-    (extra.0 as u32) & SIGNATURE_MASK == MI_WP_SIGNATURE
+    /// Set for a finger, clear for a pen.
+    const FINGER: u32 = 0x80;
+    if extra & SIGNATURE_MASK != MI_WP_SIGNATURE {
+        return false;
+    }
+    match route {
+        // (Only fingers go as touch: a pen stays the mouse it is today.)
+        TOUCH_VIA_HYPER => extra & FINGER != 0,
+        TOUCH_AS_MOUSE => false,
+        _ => rdpei,
+    }
 }
 
 /// Whether mouse-capture (game) mode is engaged.
@@ -1434,8 +1488,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             // live, forwarding the promoted copy makes every finger drive the
             // remote cursor and stomp the touch stream — swallow it. Without
             // RDPEI the promotion is deliberately kept: it is the only touch
-            // functionality (tap = click) the session can offer.
-            if promoted_from_touch() && crate::session::rdpei_active() {
+            // functionality (tap = click) the session can offer. (A Hyper
+            // stream: the same, by whether its host takes touch.)
+            if promoted_and_sent_as_touch() {
                 return LRESULT(0);
             }
             // In relative capture mode absolute moves are noise (the cursor is
@@ -1453,8 +1508,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN
         | WM_MBUTTONUP => {
             // Touch-promoted buttons (incl. press-and-hold right-click): same
-            // dedup as WM_MOUSEMOVE above — the contact already went via RDPEI.
-            if promoted_from_touch() && crate::session::rdpei_active() {
+            // dedup as WM_MOUSEMOVE above — the contact already went as touch.
+            if promoted_and_sent_as_touch() {
                 return LRESULT(0);
             }
             let (button, down) = match msg {
@@ -1513,7 +1568,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let ok = GetTouchInputInfo(htouch, &mut inputs, cb).is_ok();
             if ok {
                 let (ox, oy) = window_offset(hwnd);
+                // A Hyper stream sends fingers only: a pen stays a mouse there
+                // (its mouse copy is kept; see `sent_as_touch`).
+                let fingers_only = TOUCH_ROUTE.load(Ordering::Relaxed) != TOUCH_VIA_RDP;
                 for ti in inputs {
+                    if fingers_only && (ti.dwFlags.0 & TOUCHEVENTF_PEN.0) != 0 {
+                        continue;
+                    }
                     // TOUCHINPUT coordinates are hundredths of a *screen*
                     // pixel — unlike mouse messages, which arrive in client
                     // coordinates. Convert to client space first, then apply
@@ -1834,6 +1895,37 @@ mod tests {
         assert_eq!(monitor_at(&screens, (1920, 0)).map(|m| m.left), Some(1920));
         assert_eq!(monitor_at(&screens, (1919, 1079)).map(|m| m.left), Some(0));
         assert_eq!(monitor_at(&screens, (100, 1100)), None);
+    }
+
+    /// Windows' mouse copy of a finger is dropped exactly when the finger
+    /// itself goes to the remote side as touch.
+    #[test]
+    fn a_fingers_mouse_copy_goes_only_when_the_finger_doesnt() {
+        const FINGER: u32 = 0xFF51_5780;
+        const PEN: u32 = 0xFF51_5700;
+        const MOUSE: u32 = 0;
+        // Remote Desktop: by its touch channel (fingers and pen alike, as before).
+        assert!(sent_as_touch(FINGER, TOUCH_VIA_RDP, true));
+        assert!(sent_as_touch(PEN, TOUCH_VIA_RDP, true));
+        assert!(!sent_as_touch(FINGER, TOUCH_VIA_RDP, false));
+        // A Hyper stream to a host that takes touch: fingers go as touch,
+        // whatever a Remote Desktop session before it left behind; a pen
+        // stays a mouse.
+        assert!(sent_as_touch(FINGER, TOUCH_VIA_HYPER, false));
+        assert!(!sent_as_touch(PEN, TOUCH_VIA_HYPER, true));
+        // One that doesn't: the mouse copy is all there is.
+        assert!(!sent_as_touch(FINGER, TOUCH_AS_MOUSE, true));
+        // A real mouse is never anyone's copy.
+        for route in [TOUCH_VIA_RDP, TOUCH_VIA_HYPER, TOUCH_AS_MOUSE] {
+            assert!(!sent_as_touch(MOUSE, route, true));
+        }
+        // The stream's choice lasts as long as the stream.
+        assert_eq!(TOUCH_ROUTE.load(Ordering::SeqCst), TOUCH_VIA_RDP);
+        {
+            let _stream = HyperTouchRoute::on(true);
+            assert_eq!(TOUCH_ROUTE.load(Ordering::SeqCst), TOUCH_VIA_HYPER);
+        }
+        assert_eq!(TOUCH_ROUTE.load(Ordering::SeqCst), TOUCH_VIA_RDP);
     }
 
     /// Real windows: one put over another covers it; moved aside, it doesn't.
