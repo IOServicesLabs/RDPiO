@@ -100,6 +100,11 @@ const KEY_WAIT_BASE_MS: f64 = 400.0;
 const KEY_WAIT_MIN_MS: f64 = 600.0;
 /// …never longer (a lost feedback window can leave the count short).
 const KEY_WAIT_MAX_MS: f64 = 10_000.0;
+/// A repair counts as on its way for the time it takes at the current rate
+/// (the link's, where that's measured) plus the queue on the path, never
+/// longer than this (ms). (The client itself waits two round trips before
+/// it asks again: what it can't know is the link's rate, or the queue.)
+const REPAIR_WAIT_MAX_MS: f64 = 3_000.0;
 /// A keyframe still on its way after this long (ms) is crossing a slow link,
 /// and saturating it: the host sends it at 2.5x the target rate at least.
 /// What arrives meanwhile is what the link carries — the rate is cut to
@@ -215,6 +220,68 @@ const SLOW_PATH_MS: u64 = 60_000;
 const CARRIED_MS: u64 = 20_000;
 const GROW_HEADROOM: f64 = 2.0;
 
+/// Off the host's own network (`noisypath`, see [`Switches::noisy_path`]): a
+/// queue cuts the rate once it has stayed this long (ms, two feedback windows
+/// with frames at least), the fastest frame of each late too…
+const NOISY_LATE_MS: u64 = 100;
+/// …lost frames cut it only past this share of the frames of the last
+/// [`NOISY_LOSS_MS`] (or of the packets, by what parity rebuilt)…
+const NOISY_LOSS_HEAVY: f64 = 0.10;
+const NOISY_LOSS_MS: u64 = 2_000;
+/// …and what's delivered is held against what was sent up to this long (ms)
+/// before, whichever fits best: the client's report of a frame comes a round
+/// trip and a feedback window after it went.
+const NOISY_GAP_LAG_MS: u64 = 300;
+/// An idle stream there recovers as far as the most the path delivered over
+/// half a second in the last this long (ms)…
+const NOISY_PROVEN_MS: u64 = 120_000;
+/// …kept as the most of each this long (ms).
+const NOISY_PROVEN_STEP_MS: u64 = 5_000;
+/// A queue under the standing threshold that has stayed this long (ms)
+/// through two cuts for it, its fastest frames never more than
+/// [`QUEUE_SOFT_US`] apart, is the path grown longer (Tailscale gone from its
+/// direct route to a relay nearby): the new baseline. The stream's own would
+/// have drained in a fraction of that at three quarters of the rate, let
+/// alone half; the baseline alone takes [`BASELINE_MS`] to forget the
+/// shorter path, and the rate sat at the floor meanwhile.
+const NOISY_REBASE_MS: u64 = 2_000;
+/// Under this share of what was sent arriving for this long (ms), whatever
+/// the lag ([`NOISY_GAP_LAG_MS`]), is a stall: few frames go until more
+/// arrives (see [`RateController::drain_fps`]). The path holding everything
+/// a moment, when what's sent meanwhile only arrives late and all at once —
+/// or a link that suddenly carries a fraction (Tailscale fallen back to a
+/// relay), when every 100 ms of a 6 Mbit/s stream is most of a second of
+/// queue on a 0.8 Mbit/s one, and the cuts take half a second to be sure.
+const NOISY_STALL_MS: u64 = 150;
+const NOISY_STALL_SHARE: f64 = 0.3;
+/// …with bytes arriving all the while (a link carrying little, not one
+/// holding everything) it lasts until a frame is prompt again, the standing
+/// queue's rule has it, or this long (ms)…
+const NOISY_STALL_MAX_MS: u64 = 2_000;
+/// …and one this long (ms) with bytes arriving all the while, its frames no
+/// less late than at its start, is no hold let go (whose frames come ever
+/// less late): the link carries that little, and the rate is cut to it. (The
+/// half second's delivery gap still has what arrived before in it: 6 Mbit/s
+/// onto 0.8 was cut to 1.6 first, and queued on.)
+const NOISY_STALL_CUT_MS: u64 = 300;
+/// What the rate wasn't cut for there, as the host's perf line names it.
+/// Near the most the path carried lately (see [`Switches::brink`]): from this
+/// share of it…
+const BRINK_NEAR: f64 = 0.9;
+/// …to this, past which the path plainly carries more than it did,
+const BRINK_PAST: f64 = 1.1;
+/// the rate grows this much a 50 ms window (2% elsewhere): a tenth a second.
+const BRINK_GROW: f64 = 1.005;
+/// What the path carried counts once it's this old (ms): a climbing rate is
+/// always near what the last moments carried.
+const BRINK_LAG_MS: u64 = 2_000;
+/// A gentle cut there holds the rate this long (ms; [`HOLD_MS`] elsewhere).
+const BRINK_HOLD_MS: u64 = 3_000;
+pub const SPARED_NAMES: [&str; 3] = ["loss", "queue", "gap"];
+const SPARED_LOSS: usize = 0;
+const SPARED_QUEUE: usize = 1;
+const SPARED_GAP: usize = 2;
+
 /// Behaviours the host can switch off for A/B tests (all on by default).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Switches {
@@ -318,6 +385,96 @@ pub struct Switches {
     /// `after_key` in [`RateController::update`]). A mode switch at 62 Mbps
     /// was cut 18 times in 2 s, to the floor.
     pub key_queue_once: bool,
+    /// Off the host's own network, a path's own noise isn't read as the
+    /// stream filling it (`noisypath`). A laptop over Tailscale's direct
+    /// route (67 ms there and back at best, a Wi-Fi hop at each end) sat at
+    /// the 0.5 Mbit/s floor, 20 fps, on a path that had carried 10: the
+    /// host's log counted 0.4 cuts a second for a lost frame, 0.3 for a
+    /// queue and 0.1 for a delivery gap, each followed by [`HOLD_MS`]
+    /// without growth — and as many at 0.3 Mbit/s as at 4, so none of them
+    /// the stream's doing. (Echoes every 20 ms over that path: over 30 ms
+    /// late 0.8 times a second, mostly for a few tens of ms.) With it:
+    ///
+    /// - a lost frame cuts only with a queue that has stayed, or once more
+    ///   than [`NOISY_LOSS_HEAVY`] are lost (a path that drops what it can't
+    ///   carry) — and then once a hold, not every window;
+    /// - a queue cuts once it has stayed [`NOISY_LATE_MS`] with each
+    ///   window's fastest frame late too (a hold let go arrives in a bunch:
+    ///   its last frame is prompt), and once a hold unless it has grown by
+    ///   half since: the windows right after a cut still see the queue that
+    ///   cut it draining, and each cut again (a clean 10 Mbit/s path settled
+    ///   at 4.8);
+    /// - the delivery gap holds what arrived against what was sent up to
+    ///   [`NOISY_GAP_LAG_MS`] earlier: at 80 ms there and back a scroll's
+    ///   first frames are sent and not yet reported, which read as a link
+    ///   carrying a third of them and cut an office stream to the floor at
+    ///   every scroll (a clean 10 Mbit/s path: 0.85 Mbit/s);
+    /// - a cut for a queue or for loss goes down to what the link delivers
+    ///   if that's less than three quarters, since it's the only one for a
+    ///   while;
+    /// - a queue that stays put through two cuts is the path grown longer
+    ///   (see [`NOISY_REBASE_MS`]);
+    /// - while next to nothing of what was sent arrives, few frames go, and
+    ///   a link found to carry only a trickle is cut to that (see
+    ///   [`NOISY_STALL_MS`]): a rate that uses the path has more on its way
+    ///   when the path stops. (A relay's drop from 6 Mbit/s to 0.8: pictures
+    ///   back within 250 ms after 3.2 s; 6.9 s before any of these rules.)
+    /// - an idle stream recovers as far as the path has carried lately (see
+    ///   [`NOISY_PROVEN_MS`]), not to the resting rate: nothing shows what
+    ///   such a path carries but the stream's own frames, and a scroll
+    ///   starting at twice that queues for its length (a clean 10 Mbit/s
+    ///   path, office: pictures 211 ms late at p95, 93 with it).
+    ///
+    /// A link that really carries less still shows as a queue that stays,
+    /// stands (see [`STANDING_US`]) or as a gap at every lag. Simulated on
+    /// the laptop's path as measured (10 Mbit/s assumed): a game 0.6 → 6.4
+    /// Mbit/s and 20 → 58 fps, pictures 121 → 160 ms late at p95; an office
+    /// screen scrolled a second in five 0.5 → 6.9 Mbit/s and 10 → 59 fps,
+    /// 107 → 112 ms. The price is where the old rules were right by
+    /// accident: on a 1 Mbit/s relay a scroll's first second is 163 ms late
+    /// at p95 where the gap's cut at its start made it 130.
+    pub noisy_path: bool,
+    /// A repair on its way absorbs the client's next requests for one
+    /// (`onerepair`), as a keyframe does (`one_keyframe`), from a client
+    /// that says which frame it has. A frozen client asks again every 100
+    /// ms or two round trips; on a link that queues (a relay gone slow, a
+    /// rate far over what it carries) the repair is a second away, each
+    /// request was another repair queued behind it, and the third within a
+    /// second a keyframe behind those — into a queue already dropping what
+    /// it can't hold. Once the client has the repair, or has given up on it
+    /// (lost: a newer frame came), the next request is answered at once; on
+    /// a path that carries a repair in milliseconds nothing changes.
+    pub one_repair: bool,
+    /// Off the host's network, the last tenth up to the most the path carried
+    /// lately is climbed gently (`brink`): 0.5% a window from [`BRINK_NEAR`]
+    /// of it to [`BRINK_PAST`], where everywhere else it's 2%, and a gentle
+    /// cut there holds the rate 3 s, not 0.6. A link the stream can fill shows
+    /// what it carries only by queueing: the rate climbed back into it at 49%
+    /// a second, went over by a tenth before the queue showed, was cut, and
+    /// climbed again — every 2 s a quarter second of pictures 50 ms late, in
+    /// a game a hitch each time. Climbing the last tenth at a tenth a second,
+    /// the queue that shows the link's end is 10-15 ms. Below that share the
+    /// rate comes back as fast as ever (a cut for the path's own trouble
+    /// costs no more than before), and past it the path carries more than it
+    /// did: 2% again. Simulated: `a_full_link_is_climbed_gently`.
+    pub brink: bool,
+    /// A stall (see [`NOISY_STALL_MS`]) stays one for as long as the path
+    /// delivers under a third of what was being sent as it began
+    /// (`stallstays`) and no frame after the first through is prompt, and
+    /// is looked at for a cut until it's cut for. It was
+    /// measured against what's sent now — and frames are held back for it,
+    /// so the next window read as a path keeping up: a link gone from 6
+    /// Mbit/s to 0.8 (a route moved to a relay) had the stall over in 100
+    /// ms, the full rate back on it for 200 more, and the cut left to the
+    /// delivery gap's half second. And it was looked at once, 300 ms in,
+    /// when the only frame through was the one already on the link as it
+    /// slowed: its first packet prompt (what the clients time a frame by).
+    /// Simulated, over ten such drops: pictures within 250 ms again after
+    /// 4.8 → 2.9 s, their mean lag in the 10 s after 769 → 253 ms
+    /// (`a_link_gone_to_a_fraction`); links that fade to a tenth or a fifth
+    /// for 0.2-1.5 s are cut no more often for it, and their pictures are
+    /// as prompt or prompter.
+    pub stall_stays: bool,
 }
 
 impl Default for Switches {
@@ -345,6 +502,10 @@ impl Default for Switches {
             exact_ack: true,
             tail_repair: true,
             key_queue_once: true,
+            noisy_path: true,
+            one_repair: true,
+            brink: true,
+            stall_stays: true,
         }
     }
 }
@@ -404,6 +565,12 @@ pub struct RateController {
     /// The resolved count to wait for the newest keyframe, and until when
     /// at most (ms).
     key_wait: Option<(u64, u64)>,
+    /// The newest repair sent: the frames the client must have resolved for
+    /// it to have landed (or been given up on), and until when it's waited
+    /// for (see [`Switches::one_repair`]); and the requests it absorbed since
+    /// the last [`Self::take_repairs_collapsed`].
+    repair_wait: Option<(u64, u64)>,
+    repairs_collapsed: u32,
     /// Once the sender has finished the newest keyframe: the feedback windows
     /// in a row since in which nothing arrived, and their length (ms; see
     /// [`KEY_STALL_MS`]).
@@ -488,6 +655,53 @@ pub struct RateController {
     /// The client can't see the stream and nothing is sent (see
     /// [`Self::set_paused`]).
     paused: bool,
+    /// For [`Switches::noisy_path`]: feedback windows with frames in a row
+    /// whose queue was over the hard and the soft threshold (how many, and
+    /// their ms)…
+    late_hard: (u32, u64),
+    late_soft: (u32, u64),
+    /// …per window of the last [`NOISY_LOSS_MS`]: when, frames arrived and
+    /// frames lost…
+    recent_frames: std::collections::VecDeque<(u64, u32, u32)>,
+    /// …per window of the last [`GAP_MS`] and [`NOISY_GAP_LAG_MS`]: when,
+    /// and wire bytes sent since the one before…
+    sent_log: std::collections::VecDeque<(u64, u64)>,
+    /// …and what the rate wasn't cut for since the last
+    /// [`Self::take_spared`] ([`SPARED_NAMES`]).
+    spared: [u32; SPARED_NAMES.len()],
+    /// While a queue stays ([`Self::late_hard`]): since when, the least and
+    /// the most its fastest frames were late (µs), and the cuts for it (see
+    /// [`NOISY_REBASE_MS`]); and the baselines moved so since the last
+    /// [`Self::take_rebased`].
+    late_span: Option<(u64, i64, i64, u32)>,
+    rebased: u32,
+    /// Next to nothing of what was sent is arriving (see
+    /// [`NOISY_STALL_MS`]), and how often that began since the last
+    /// [`Self::take_stalls`].
+    stall: Option<Stall>,
+    stalls: u32,
+    /// The most the path delivered over half a second, per
+    /// [`NOISY_PROVEN_STEP_MS`] of the last [`NOISY_PROVEN_MS`] (when, bits
+    /// per second in encoder terms).
+    proven: std::collections::VecDeque<(u64, f64)>,
+}
+
+/// A stall (see [`NOISY_STALL_MS`]): since when, what arrived in it over how
+/// long, its windows and those with nothing arriving, how late the fastest
+/// frame of its first window with one was and of its last (µs), and whether
+/// it has been looked at for a cut.
+#[derive(Clone, Copy, Debug, Default)]
+struct Stall {
+    since_ms: u64,
+    bytes: u64,
+    ms: u64,
+    windows: u32,
+    empty: u32,
+    late_us: Option<(i64, i64)>,
+    judged: bool,
+    /// What was being sent as it began (bytes a millisecond, the least over
+    /// the lags [`RateController::stall_now`] tries).
+    sent_per_ms: f64,
 }
 
 /// The reasons the rate is cut, as the host's perf line names them.
@@ -544,6 +758,8 @@ impl RateController {
             sent_frames: 0,
             resolved: 0,
             key_wait: None,
+            repair_wait: None,
+            repairs_collapsed: 0,
             key_stall: None,
             resolved_ahead: 0,
             exact: false,
@@ -579,12 +795,70 @@ impl RateController {
             carried: Default::default(),
             cuts: Default::default(),
             paused: false,
+            late_hard: (0, 0),
+            late_soft: (0, 0),
+            recent_frames: Default::default(),
+            sent_log: Default::default(),
+            spared: Default::default(),
+            late_span: None,
+            rebased: 0,
+            stall: None,
+            stalls: 0,
+            proven: Default::default(),
         }
     }
 
     /// The cuts since the last call, by reason ([`CUT_NAMES`]).
     pub fn take_cuts(&mut self) -> [u32; CUT_NAMES.len()] {
         std::mem::take(&mut self.cuts)
+    }
+
+    /// What the rate wasn't cut for since the last call, by reason
+    /// ([`SPARED_NAMES`]; see [`Switches::noisy_path`]).
+    pub fn take_spared(&mut self) -> [u32; SPARED_NAMES.len()] {
+        std::mem::take(&mut self.spared)
+    }
+
+    /// Times since the last call a queue that stayed put became the
+    /// baseline (see [`NOISY_REBASE_MS`]).
+    pub fn take_rebased(&mut self) -> u32 {
+        std::mem::take(&mut self.rebased)
+    }
+
+    /// Next to nothing of what was sent is arriving (see [`NOISY_STALL_MS`]):
+    /// [`Self::drain_fps`] holds frames back for it, a moment at a time.
+    pub fn stalled(&self) -> bool {
+        self.stall.is_some()
+    }
+
+    /// Stalls begun since the last call.
+    pub fn take_stalls(&mut self) -> u32 {
+        std::mem::take(&mut self.stalls)
+    }
+
+    /// See [`NOISY_STALL_MS`]: if next to nothing of what was sent is
+    /// arriving, what was being sent (bytes a millisecond, the least over
+    /// the lags tried).
+    fn stall_now(&self, now_ms: u64) -> Option<f64> {
+        let (mut got, mut ms, mut from) = (0u64, 0u64, now_ms);
+        for &(t, _, bytes, window) in self.gap.iter().rev() {
+            (got, ms, from) = (got + bytes, ms + window, t.saturating_sub(window));
+            if ms >= NOISY_STALL_MS {
+                break;
+            }
+        }
+        if ms < NOISY_STALL_MS {
+            return None;
+        }
+        let mut least = f64::INFINITY;
+        for lag in (0..=NOISY_GAP_LAG_MS).step_by(50) {
+            let sent: u64 = self.sent_log.iter().filter(|&&(t, _)| t + lag > from && t + lag <= now_ms).map(|e| e.1).sum();
+            if sent as f64 * 8.0 * 1000.0 / (ms as f64) < self.limits.min_bps as f64 || got as f64 >= NOISY_STALL_SHARE * sent as f64 {
+                return None;
+            }
+            least = least.min(sent as f64 / ms as f64);
+        }
+        Some(least)
     }
 
     pub fn switches(&self) -> Switches {
@@ -638,7 +912,7 @@ impl RateController {
     pub fn drain_fps(&self, now_ms: u64) -> Option<u32> {
         let draining = self.draining && self.switches.drain && self.switches.standing_queue;
         let probing = self.switches.key_probe && self.key_in_flight(now_ms) && now_ms.saturating_sub(self.key_sent_ms) >= KEY_PROBE_MS;
-        (draining || probing).then_some(DRAIN_FPS)
+        (draining || probing || self.stall.is_some()).then_some(DRAIN_FPS)
     }
 
     /// The fastest the sender may put a frame's packets out (bits per
@@ -774,6 +1048,7 @@ impl RateController {
     /// frame big enough to time, and the radio's bumps would read as its
     /// queue again.)
     fn doubt_link(&mut self, carried: f64, now_ms: u64) {
+        self.proven.clear();
         self.link_bps = self.lan.then_some(carried * self.overhead);
         self.link_doubt_until_ms = now_ms + LINK_DOUBT_MS;
         self.link_seen.clear();
@@ -794,6 +1069,29 @@ impl RateController {
             return None;
         }
         Some((got as f64 / sent as f64, got as f64 * 8.0 * 1000.0 / ms as f64 / self.overhead))
+    }
+
+    /// [`Self::delivery_gap`] with what was sent taken up to
+    /// [`NOISY_GAP_LAG_MS`] earlier, whichever lag shows the least missing
+    /// (`None` too when at one of them next to nothing was sent: nothing to
+    /// hold the delivery against). See [`Switches::noisy_path`].
+    fn delivery_gap_lagged(&self, now_ms: u64) -> Option<(f64, f64)> {
+        let (first, got, ms) = self.gap.iter().fold((u64::MAX, 0u64, 0u64), |(f, g, m), e| (f.min(e.0), g + e.2, m + e.3));
+        if ms < GAP_MS * 4 / 5 || got == 0 {
+            return None;
+        }
+        // (The gap's windows began one before its first report.)
+        let from = first.saturating_sub(self.gap.front().map_or(0, |e| e.3));
+        let mut best: Option<f64> = None;
+        for lag in (0..=NOISY_GAP_LAG_MS).step_by(50) {
+            let sent: u64 = self.sent_log.iter().filter(|&&(t, _)| t + lag > from && t + lag <= now_ms).map(|e| e.1).sum();
+            if (sent as f64) * 8.0 * 1000.0 / (ms as f64) < self.limits.min_bps as f64 {
+                return None;
+            }
+            let ratio = got as f64 / sent as f64;
+            best = Some(best.map_or(ratio, |b| b.max(ratio)));
+        }
+        best.map(|ratio| (ratio, got as f64 * 8.0 * 1000.0 / ms as f64 / self.overhead))
     }
 
     /// Whether the newest keyframe has yet to reach the client (or be given
@@ -841,6 +1139,40 @@ impl RateController {
     /// Keyframe requests collapsed since the last call.
     pub fn take_collapsed(&mut self) -> u32 {
         std::mem::take(&mut self.collapsed)
+    }
+
+    /// The most the path carried over half a second lately (bits per second,
+    /// the encoder's), from 20 s ago to [`BRINK_LAG_MS`] ago: see
+    /// [`Switches::brink`].
+    pub fn brink(&self, now_ms: u64) -> Option<f64> {
+        self.carried.iter().filter(|&&(t, _)| now_ms.saturating_sub(t) >= BRINK_LAG_MS).map(|&(_, b)| b).reduce(f64::max)
+    }
+
+    /// Repair `frame_id` (a frame coded from a long-term reference after a
+    /// loss), `bytes` long, went out.
+    pub fn note_repair(&mut self, frame_id: u32, bytes: usize, now_ms: u64) {
+        let rate = self.link_shown().map_or(self.bitrate, |l| (l / self.overhead).max(self.bitrate));
+        let transmit_ms = bytes as f64 * 8.0 * 1000.0 / rate.max(1.0);
+        let queue_ms = self.queue_min_us.max(0) as f64 / 1000.0;
+        let wait = (transmit_ms + queue_ms).min(REPAIR_WAIT_MAX_MS);
+        self.repair_wait = Some((frame_id as u64 + 1, now_ms + wait as u64));
+    }
+
+    /// The client asks for a repair while the last one hasn't reached it
+    /// yet: true if the request is collapsed into that one (see
+    /// [`Switches::one_repair`]).
+    pub fn collapse_repair_request(&mut self, now_ms: u64) -> bool {
+        let exact = self.exact && self.switches.exact_ack;
+        let waiting = self.switches.one_repair && exact && self.repair_wait.is_some_and(|(need, until)| self.resolved < need && now_ms < until);
+        if waiting {
+            self.repairs_collapsed += 1;
+        }
+        waiting
+    }
+
+    /// Repair requests collapsed since the last call.
+    pub fn take_repairs_collapsed(&mut self) -> u32 {
+        std::mem::take(&mut self.repairs_collapsed)
     }
 
     /// For the log when a keyframe request is answered: the newest keyframe's
@@ -974,9 +1306,25 @@ impl RateController {
         while self.gap.front().is_some_and(|&(t, ..)| now_ms.saturating_sub(t) > GAP_MS) {
             self.gap.pop_front();
         }
+        self.sent_log.push_back((now_ms, self.sent_wire));
+        while self.sent_log.front().is_some_and(|&(t, _)| now_ms.saturating_sub(t) > 2 * GAP_MS + NOISY_GAP_LAG_MS) {
+            self.sent_log.pop_front();
+        }
+        self.recent_frames.push_back((now_ms, fb.frames, fb.frames_lost));
+        while self.recent_frames.front().is_some_and(|&(t, ..)| now_ms.saturating_sub(t) > NOISY_LOSS_MS) {
+            self.recent_frames.pop_front();
+        }
         let (bytes, ms) = self.gap.iter().fold((0, 0), |(b, m), &(_, _, d, w)| (b + d, m + w));
         if ms >= GAP_MS / 2 {
-            self.carried.push_back((now_ms, bytes as f64 * 8.0 * 1000.0 / ms as f64 / self.overhead));
+            let rate = bytes as f64 * 8.0 * 1000.0 / ms as f64 / self.overhead;
+            self.carried.push_back((now_ms, rate));
+            match self.proven.back_mut() {
+                Some((t, most)) if now_ms.saturating_sub(*t) < NOISY_PROVEN_STEP_MS => *most = most.max(rate),
+                _ => self.proven.push_back((now_ms, rate)),
+            }
+        }
+        while self.proven.front().is_some_and(|&(t, _)| now_ms.saturating_sub(t) > NOISY_PROVEN_MS) {
+            self.proven.pop_front();
         }
         while self.carried.front().is_some_and(|&(t, _)| now_ms.saturating_sub(t) > CARRIED_MS) {
             self.carried.pop_front();
@@ -1155,6 +1503,32 @@ impl RateController {
         let lone = self.switches.lone_frame && fb.frames < 2 && queue_us <= STANDING_US;
         let lasting = fb.frames > 0 && queue_us > QUEUE_HARD_US && self.last_queue_us > QUEUE_HARD_US && !burst && !lone;
         let ours = self.link_shown().is_none_or(|l| own_us(l) >= QUEUE_SOFT_US as f64 && !too_big(l)) || lasting;
+        // Off the host's network (see [`Switches::noisy_path`]): a queue is
+        // the stream's once it stays, a lost frame once there's a queue with
+        // it or many are lost.
+        let noisy = self.switches.noisy_path && !self.lan;
+        if fb.frames > 0 {
+            // (A hold let go comes in a bunch: its last frame prompt.)
+            let bunched = queue_min_us < (queue_us / 2).max(QUEUE_SOFT_US);
+            let step = |late: &mut (u32, u64), over: bool| *late = if over { (late.0 + 1, late.1 + window_ms) } else { (0, 0) };
+            step(&mut self.late_hard, queue_us > QUEUE_HARD_US && !bunched);
+            step(&mut self.late_soft, queue_us > QUEUE_SOFT_US && !bunched);
+            if self.late_hard.0 == 0 {
+                self.late_span = None;
+            } else {
+                let (since, lo, hi, cuts) = self.late_span.get_or_insert((now_ms, queue_min_us, queue_min_us, 0));
+                (*lo, *hi) = ((*lo).min(queue_min_us), (*hi).max(queue_min_us));
+                let put = *hi <= STANDING_US && *hi - *lo <= QUEUE_SOFT_US;
+                if noisy && put && *cuts >= 2 && now_ms.saturating_sub(*since) >= NOISY_REBASE_MS {
+                    self.minima.clear();
+                    self.minima.push_back((now_ms, fb.delay_min_us));
+                    (self.late_hard, self.late_soft, self.late_span) = ((0, 0), (0, 0), None);
+                    self.rebased += 1;
+                }
+            }
+        }
+        let stays = |late: (u32, u64)| late.0 >= 2 && late.1 >= NOISY_LATE_MS;
+        let (arrived, lost) = self.recent_frames.iter().fold((0u32, 0u32), |(a, l), e| (a + e.1, l + e.2));
 
         // Bulk yields first: it halves at the first sign of queueing or a
         // lost frame, and grows only while something is waiting to go.
@@ -1170,7 +1544,7 @@ impl RateController {
         // big frame's tail still draining shows up as the next one's queue):
         // only then can a queue be ours.
         let busy = used.max(self.last_used) >= self.bitrate * 0.5;
-        self.last_used = used;
+        let last_used = std::mem::replace(&mut self.last_used, used);
         // Queueing while the stream barely sends is the radio's jitter (Wi-Fi
         // power save holds packets up to a beacon interval), not our
         // congestion: cutting for it, however long, ratcheted an office
@@ -1207,16 +1581,87 @@ impl RateController {
         // less than we send, whatever the delay says yet (on a relay, the
         // delay of the frames that tell is seconds away).
         let gap = self.delivery_gap();
+        let gap = if noisy {
+            let lagged = self.delivery_gap_lagged(now_ms);
+            if gap.is_some_and(|g| g.0 < GAP_CUT) && !lagged.is_some_and(|g| g.0 < GAP_CUT) {
+                self.spared[SPARED_GAP] += 1;
+            }
+            lagged
+        } else {
+            gap
+        };
         // (Not while a keyframe is on its way: the probe above reads the link
         // from it, and the half second it's sent in is all gap. A stream's
         // first keyframe crossing two Wi-Fi hops cut a LAN to the floor.)
         let probing = self.switches.key_probe && self.key_in_flight(now_ms);
+        // A stall (see [`NOISY_STALL_MS`]).
+        if let Some(mut stall) = self.stall.take().filter(|_| noisy) {
+            stall.bytes += fb.bytes;
+            stall.ms += window_ms;
+            stall.windows += 1;
+            stall.empty += (fb.bytes == 0) as u32;
+            let prompt = fb.frames > 0 && queue_min_us <= QUEUE_HARD_US;
+            // (The first frame through says nothing: it was on the link as
+            // it slowed, and a frame is timed by its first packet.)
+            let tells = prompt && stall.late_us.is_some();
+            if fb.frames > 0 {
+                stall.late_us = Some((stall.late_us.map_or(queue_min_us, |l| l.0), queue_min_us));
+            }
+            let trickling = stall.empty * 4 <= stall.windows;
+            // Still one (see [`Switches::stall_stays`]): against what was
+            // being sent as it began — frames are held back since, and what
+            // goes out now says nothing of the link — until a frame that
+            // tells is prompt.
+            let still = if self.switches.stall_stays {
+                let (got, ms) = self.gap.iter().rev().take(NOISY_STALL_MS.div_ceil(50) as usize).fold((0u64, 0u64), |(b, m), e| (b + e.2, m + e.3));
+                !tells && (got as f64) < NOISY_STALL_SHARE * stall.sent_per_ms * ms as f64
+            } else {
+                self.stall_now(now_ms).is_some()
+            };
+            if (trickling && !prompt || still) && !self.draining && now_ms.saturating_sub(stall.since_ms) < NOISY_STALL_MAX_MS {
+                let link = rate_of((stall.bytes, stall.ms), self.overhead);
+                if !stall.judged && stall.ms >= NOISY_STALL_CUT_MS {
+                    let slow = trickling && stall.late_us.is_some_and(|(first, last)| last > STANDING_US && last >= first);
+                    // (Looked at once — or, with `stallstays`, until it's
+                    // cut for: the frame on the link as it slowed has its
+                    // first packet prompt and its last a third of a second
+                    // late, and the first that tells comes after it.)
+                    stall.judged = slow || !self.switches.stall_stays;
+                    if slow && link * 0.85 < self.bitrate {
+                        self.bitrate = (link * 0.85).max(self.limits.min_bps as f64);
+                        self.hold_until_ms = now_ms + HOLD_MS;
+                        self.last_cut_ms = Some(now_ms);
+                        self.slow_until_ms = now_ms + SLOW_PATH_MS;
+                        self.cuts[CUT_GAP] += 1;
+                        self.doubt_link(link, now_ms);
+                        self.bulk = self.bulk_min(now_ms);
+                        self.gap.clear();
+                    }
+                }
+                self.stall = Some(stall);
+            }
+        } else if let Some(sent_per_ms) = self.stall_now(now_ms).filter(|_| noisy && !probing && self.switches.gap_cut) {
+            // (What it was seen in is its start.)
+            let mut stall = Stall { since_ms: now_ms, sent_per_ms, ..Stall::default() };
+            for &(_, _, bytes, window) in self.gap.iter().rev() {
+                (stall.bytes, stall.ms, stall.windows) = (stall.bytes + bytes, stall.ms + window, stall.windows + 1);
+                stall.empty += (bytes == 0) as u32;
+                if stall.ms >= NOISY_STALL_MS {
+                    break;
+                }
+            }
+            self.stall = Some(stall);
+            self.stalls += 1;
+        }
         // (Nor on a LAN its probes show carries far more than was sent: what
         // the radio held up comes in a burst — the link never filled. Read
         // as the link, an office stream's idle half second cut it to 0.3
         // Mbps, and each bump after that was its queue.)
         let held = |(ratio, got): (f64, f64)| self.lan && self.link_bps.is_some_and(|l| l / self.overhead > 2.0 * got / ratio.max(0.01));
-        if let Some((_, link)) = gap.filter(|&g| self.switches.gap_cut && g.0 < GAP_CUT && !probing && !held(g)) {
+        // (Nor while nothing at all arrives, off the host's network: a path
+        // holding everything says nothing of what it carries.)
+        let hold = self.stall.is_some_and(|s| s.empty * 4 > s.windows);
+        if let Some((_, link)) = gap.filter(|&g| self.switches.gap_cut && g.0 < GAP_CUT && !probing && !held(g) && !hold) {
             let floor = self.lan_floor(now_ms);
             if link * 0.85 < self.bitrate && self.bitrate > floor {
                 self.bitrate = (link * 0.85).max(self.limits.min_bps as f64).max(floor);
@@ -1332,23 +1777,52 @@ impl RateController {
         let after_key = self.key_wait.is_some_and(|(need, _)| need == 1 || every_key)
             && self.key_landed_ms.is_some_and(|t| t.saturating_sub(self.key_sent_ms) < KEY_PROBE_MS)
             && now_ms.saturating_sub(self.key_sent_ms) < KEY_QUEUE_MS;
-        let recut = !after_key
+        let recut = !(after_key || noisy)
             || self.queue_cut.is_none_or(|(t, q)| now_ms.saturating_sub(t) >= HOLD_MS || queue_us > q * 3 / 2);
-        let decrease = if fb.frames_lost > 0 {
+        // (See [`Switches::noisy_path`]. Three lost at least, five of a stream
+        // sending little: one of an idle office stream's ten frames a second
+        // is a tenth, and the cut is one it can't earn back.)
+        let heavy = lost >= if busy { 3 } else { 5 } && lost as f64 > NOISY_LOSS_HEAVY * (arrived + lost) as f64
+            || self.loss as f64 > NOISY_LOSS_HEAVY;
+        let loss_cuts = !noisy || stays(self.late_hard) || heavy && self.last_cut_ms.is_none_or(|t| now_ms.saturating_sub(t) >= HOLD_MS);
+        let soft_slow = self.switches.soft_slow && self.bitrate < SLOW_PACE_BELOW_BPS;
+        let decrease = if fb.frames_lost > 0 && loss_cuts {
             Some((0.75, CUT_LOSS))
-        } else if queue_us > QUEUE_HARD_US && busy && ours && recut {
+        } else if queue_us > QUEUE_HARD_US && busy && ours && recut && (!noisy || stays(self.late_hard)) {
             Some((0.75, CUT_QUEUE))
-        } else if queue_us > QUEUE_SOFT_US && busy && ours && recut && !(self.switches.soft_slow && self.bitrate < SLOW_PACE_BELOW_BPS) {
+        } else if queue_us > QUEUE_SOFT_US && busy && ours && recut && !soft_slow && (!noisy || stays(self.late_soft)) {
             Some((0.93, CUT_SOFT))
         } else {
             None
         };
+        if decrease.is_none() && noisy {
+            if fb.frames_lost > 0 {
+                self.spared[SPARED_LOSS] += 1;
+            } else if queue_us > QUEUE_HARD_US && busy || queue_us > QUEUE_SOFT_US && busy && !soft_slow {
+                self.spared[SPARED_QUEUE] += 1;
+            }
+        }
+        // Near the most the path carried lately (see [`Switches::brink`]).
+        let near = self.switches.brink
+            && !self.lan
+            && self.brink(now_ms).is_some_and(|b| self.bitrate >= b * BRINK_NEAR && self.bitrate < b * BRINK_PAST);
         if let Some((f, why)) = decrease {
             self.cuts[why] += 1;
             if why != CUT_LOSS {
                 self.queue_cut = Some((now_ms, queue_us));
             }
+            if let Some(span) = self.late_span.as_mut().filter(|_| why != CUT_SOFT) {
+                span.3 += 1;
+            }
             self.bitrate *= f;
+            // (One cut a hold has to do there: to what the link delivers, if
+            // that's less — the more of this window and the last. A rate
+            // twice the link's is then cut once, not a quarter at a time
+            // while its queue grows. Only a stream using its budget shows
+            // what the link delivers.)
+            if noisy && why != CUT_SOFT && busy {
+                self.bitrate = self.bitrate.min(delivered.max(last_used) * 0.85);
+            }
             // A lost frame alone (random Wi-Fi loss) shouldn't cut below what
             // demonstrably gets through — in encoder terms: delivered bytes
             // include shard headers and parity. A growing queue gets no
@@ -1367,7 +1841,7 @@ impl RateController {
                 // A delay bump on the LAN: not under the floor.
                 self.bitrate = self.bitrate.max(self.lan_floor(now_ms).min(self.bitrate / f));
             }
-            self.hold_until_ms = now_ms + HOLD_MS;
+            self.hold_until_ms = now_ms + if near && why == CUT_SOFT { BRINK_HOLD_MS } else { HOLD_MS };
             self.last_cut_ms = Some(now_ms);
         } else if now_ms >= self.hold_until_ms {
             // A warm start grows fast until something first pushes back.
@@ -1405,8 +1879,17 @@ impl RateController {
             // Growth per unit of time, not per window: the factors are a 50 ms
             // window's, and the client reports every 100 ms when calm and every
             // 250 ms with no video (per window, that grew 2-5x slower there).
-            let grow = (if warm { WARM_RAMP } else { 1.02 }).powf((window_ms as f64 / 50.0).clamp(0.5, 5.0));
+            let grow_by = |per: f64| per.powf((window_ms as f64 / 50.0).clamp(0.5, 5.0));
+            let grow = grow_by(if warm { WARM_RAMP } else { 1.02 });
             if busy && calm {
+                // (The last tenth up to what the path carried lately, gently:
+                // see [`Switches::brink`]. Only a stream using its budget
+                // climbs into a link; an idle one recovers as far as the
+                // path has carried and no further. Coming back to it faster
+                // than 2% a window after a cut was tried: 4-7% more rate on
+                // a noisy path for 2-4 ms more on the slowest tenth of
+                // pictures and a tenth more cuts — not for a game.)
+                let grow = if near && !warm { grow_by(BRINK_GROW) } else { grow };
                 self.bitrate = (self.bitrate * grow).min(ceiling);
                 if let Some(c) = &mut self.warm_cap {
                     *c = c.max(self.bitrate);
@@ -1418,7 +1901,13 @@ impl RateController {
                 && self.last_cut_ms.is_none_or(|t| now_ms.saturating_sub(t) >= RECOVER_AFTER_MS)
             {
                 // Idle and clean for a while: back toward the resting rate
-                // (fast while far below what the link has shown).
+                // (fast while far below what the link has shown). Off the
+                // host's network, as far as the path has carried lately and
+                // no further (see [`Switches::noisy_path`]): nothing shows
+                // what such a path carries but the stream's own frames, and
+                // a scroll that starts at twice that queues for its length.
+                let proven = self.carried.iter().chain(&self.proven).map(|&(_, b)| b).fold(used, f64::max);
+                let ceiling = if noisy { ceiling.min(proven.max(self.bitrate)) } else { ceiling };
                 self.bitrate = (self.bitrate * grow).min(resting).min(ceiling);
             }
         }
@@ -1506,6 +1995,48 @@ impl FrameRate {
 mod tests {
     use super::*;
 
+    /// The rules of the host's own network, which every path had before
+    /// [`Switches::noisy_path`]: a queue or a lost frame cuts at once.
+    const PLAIN: Switches = Switches {
+        standing_queue: true,
+        drain: true,
+        one_keyframe: true,
+        fec_floor: true,
+        key_probe: true,
+        gap_cut: true,
+        slow_pace: false,
+        grow_cap: true,
+        soft_slow: true,
+        probe_train: true,
+        pause_hold: true,
+        held_burst: true,
+        own_queue: true,
+        lone_frame: true,
+        repair_fec: true,
+        interleave: true,
+        probe_idle: true,
+        lan_floor: true,
+        link_memory: true,
+        exact_ack: true,
+        tail_repair: true,
+        key_queue_once: true,
+        noisy_path: false,
+        one_repair: true,
+        brink: false,
+        stall_stays: false,
+    };
+
+    fn plain(limits: Limits) -> RateController {
+        let mut r = RateController::new(limits);
+        r.set_switches(PLAIN);
+        r
+    }
+
+    /// A window whose every frame was late (`delay_min` too).
+    fn late(bytes_per_window: u64, delay_min: i64, delay_avg: i64) -> Feedback {
+        Feedback { delay_min_us: delay_min, ..fb(bytes_per_window, delay_avg, 0, 0) }
+    }
+
     fn fb(bytes_per_window: u64, delay_avg: i64, frames_lost: u32, recovered: u32) -> Feedback {
         Feedback {
             ltr_frame: None,
@@ -1558,17 +2089,222 @@ mod tests {
 
     #[test]
     fn queueing_delay_backs_off_before_loss() {
-        let mut r = RateController::new(Limits::default());
+        let mut r = plain(Limits::default());
         let full = r.bitrate_bps() as u64 / 8 / 20;
         r.update(&fb(full, 5_000, 0, 0), 50, 0);
         let before = r.bitrate_bps();
         r.update(&fb(full, 5_000 + 40_000, 0, 0), 50, 50);
+        assert!((r.bitrate_bps() as f64) <= before as f64 * 0.76);
+        // Off the host's network: once it has stayed a second window.
+        let mut r = RateController::new(Limits::default());
+        r.update(&fb(full, 5_000, 0, 0), 50, 0);
+        r.update(&late(full, 5_000 + 35_000, 5_000 + 40_000), 50, 50);
+        assert_eq!(r.bitrate_bps(), before);
+        r.update(&late(full, 5_000 + 35_000, 5_000 + 40_000), 50, 100);
         assert!((r.bitrate_bps() as f64) <= before as f64 * 0.76);
     }
 
     /// The tablet's log: an office stream sending a sliver of its budget, the
     /// tablet's Wi-Fi dozing (delay bumps of 30-100 ms), nothing lost. It used
     /// to sit at 1 Mbps; it keeps its rate.
+    /// Off the host's network a lost frame alone is the path's (see
+    /// [`Switches::noisy_path`]): no cut for it — for many, or for one with a
+    /// queue that has stayed.
+    #[test]
+    fn off_the_lan_a_lost_frame_alone_does_not_cut() {
+        let mut r = RateController::new(Limits::default());
+        let full = |r: &RateController| r.bitrate_bps() as u64 / 8 / 20;
+        for t in 0..40 {
+            r.update(&fb(full(&r), 5_000, 0, 0), 50, t * 50);
+        }
+        let before = r.bitrate_bps();
+        r.update(&fb(full(&r), 5_000, 1, 0), 50, 2_000);
+        assert!(r.bitrate_bps() >= before);
+        assert_eq!((r.take_cuts()[CUT_LOSS], r.take_spared()[SPARED_LOSS]), (0, 1));
+        // With a queue that has stayed: the link's.
+        r.update(&late(full(&r), 45_000, 50_000), 50, 2_050);
+        r.update(&Feedback { frames_lost: 1, ..late(full(&r), 45_000, 50_000) }, 50, 2_100);
+        assert_eq!(r.take_cuts()[CUT_LOSS], 1);
+        assert!(r.bitrate_bps() < before);
+        // Many: a link dropping what it can't carry.
+        let mut r = RateController::new(Limits::default());
+        r.update(&fb(full(&r), 5_000, 0, 0), 50, 0);
+        r.update(&fb(full(&r), 5_000, 2, 0), 50, 50);
+        assert_eq!(r.take_cuts()[CUT_LOSS], 0);
+        r.update(&fb(full(&r), 5_000, 2, 0), 50, 100);
+        assert_eq!(r.take_cuts()[CUT_LOSS], 1);
+    }
+
+    /// A scroll starting off the host's network: what's sent leads what has
+    /// arrived by the feedback's lag (150 ms here), which isn't a link
+    /// carrying a third of it.
+    #[test]
+    fn a_scroll_starting_is_not_a_delivery_gap() {
+        let run = |switches: Switches| {
+            let mut r = RateController::new(Limits { start_bps: 4_000_000, ..Limits::default() });
+            r.set_switches(switches);
+            let mut t = 0;
+            for _ in 0..40 {
+                r.note_sent(1_000, 1_100);
+                r.update(&fb(1_100, 5_000, 0, 0), 50, t);
+                t += 50;
+            }
+            for i in 0..12 {
+                r.note_sent(25_000, 27_000);
+                r.update(&fb(if i < 3 { 1_100 } else { 27_000 }, 5_000, 0, 0), 50, t);
+                t += 50;
+                assert!(!r.stalled(), "window {i}");
+            }
+            (r.take_cuts()[CUT_GAP], r.take_spared()[SPARED_GAP] > 0)
+        };
+        assert_eq!(run(Switches::default()), (0, true));
+        assert!(run(PLAIN).0 > 0);
+    }
+
+    /// Tailscale gone from its direct route to a relay nearby: every frame
+    /// 60 ms later from one window on. Two cuts for it and two seconds, and
+    /// that's the baseline — not the 30 s the baseline alone takes to forget
+    /// the shorter path, the rate at the floor meanwhile.
+    #[test]
+    fn a_longer_path_off_the_lan_is_the_baseline_in_seconds() {
+        let run = |switches: Switches| {
+            let mut r = RateController::new(Limits { start_bps: 4_000_000, ..Limits::default() });
+            r.set_switches(switches);
+            let mut t = 0;
+            let mut step = |r: &mut RateController, more: i64| {
+                r.update(&late(r.bitrate_bps() as u64 / 8 / 20, 5_000 + more, 7_000 + more), 50, t);
+                t += 50;
+            };
+            for _ in 0..40 {
+                step(&mut r, 0);
+            }
+            let before = r.bitrate_bps();
+            for _ in 0..NOISY_REBASE_MS / 50 + 4 {
+                step(&mut r, 60_000);
+            }
+            let (rebased, low) = (r.take_rebased(), r.bitrate_bps());
+            r.take_cuts();
+            for _ in 0..100 {
+                step(&mut r, 60_000);
+            }
+            (before, rebased, low, r.bitrate_bps(), r.take_cuts().iter().sum::<u32>())
+        };
+        let (before, rebased, low, after, cuts) = run(Switches::default());
+        assert_eq!(rebased, 1);
+        assert!(low < before && after > before, "{before}, {low}, {after}");
+        assert_eq!(cuts, 0);
+        // (As every path was: cut all the while.)
+        let (before, rebased, _, after, cuts) = run(PLAIN);
+        assert_eq!(rebased, 0);
+        assert!(after < before / 2 && cuts > 0, "{before}, {after}, {cuts}");
+    }
+
+    /// Off the host's network, next to nothing of what was sent arriving
+    /// holds frames back (see [`NOISY_STALL_MS`]): a hold lets go and it's
+    /// over, nothing cut; a link carrying a fraction is cut to that.
+    #[test]
+    fn a_stall_holds_frames_back() {
+        let nothing = Feedback { frames: 0, shards: 0, ..fb(0, 5_000, 0, 0) };
+        let start = || {
+            let mut r = RateController::new(Limits { start_bps: 6_000_000, ..Limits::default() });
+            for t in 0..40 {
+                r.note_sent(37_500, 40_000);
+                r.update(&fb(40_000, 5_000, 0, 0), 50, t * 50);
+            }
+            r.take_cuts();
+            (r, 2_000)
+        };
+        // The path holds everything for 250 ms…
+        let (mut r, mut t) = start();
+        let rate = r.bitrate_bps();
+        for i in 0..5 {
+            r.note_sent(37_500, 40_000);
+            r.update(&nothing, 50, t);
+            t += 50;
+            assert_eq!(r.stalled(), i >= 2, "window {i}");
+            assert_eq!(r.drain_fps(t), (i >= 2).then_some(DRAIN_FPS));
+        }
+        // …then lets it all go: its last frame prompt.
+        r.note_sent(37_500, 40_000);
+        r.update(&Feedback { frames: 18, delay_min_us: 9_000, ..fb(240_000, 130_000, 0, 0) }, 50, t);
+        assert!(!r.stalled());
+        assert_eq!((r.take_cuts(), r.take_stalls()), ([0; 7], 1));
+        assert!(r.bitrate_bps() >= rate);
+        // The link carries 0.8 Mbit/s from one window on: a trickle, a frame
+        // every 200 ms and each later than the last.
+        let (mut r, mut t) = start();
+        for i in 0..6u64 {
+            // (Few frames go once it has stalled.)
+            if !r.stalled() || i % 3 == 0 {
+                r.note_sent(37_500, 40_000);
+            }
+            let late_us = 5_000 + 150_000 + i as i64 * 60_000;
+            let frames = (i % 4 == 3) as u32;
+            r.update(&Feedback { frames, delay_min_us: late_us, ..fb(5_000, late_us, 0, 0) }, 50, t);
+            t += 50;
+            assert_eq!(r.stalled(), i >= 2, "window {i}");
+        }
+        assert_eq!(r.take_cuts()[CUT_GAP], 1);
+        assert!((500_000..800_000).contains(&r.bitrate_bps()), "{}", r.bitrate_bps());
+        // It lasts while that's so; a prompt frame ends it.
+        r.update(&Feedback { frames: 0, ..fb(5_000, 5_000, 0, 0) }, 50, t);
+        assert!(r.stalled());
+        r.update(&Feedback { frames: 1, delay_min_us: 9_000, ..fb(5_000, 9_000, 0, 0) }, 50, t + 50);
+        assert!(!r.stalled());
+        // Switched off: no such rule.
+        let (mut r, t) = start();
+        r.set_switches(PLAIN);
+        for i in 0..5 {
+            r.note_sent(37_500, 40_000);
+            r.update(&nothing, 50, t + i * 50);
+        }
+        assert!(!r.stalled());
+    }
+
+    /// A repair on its way absorbs the requests for another (`onerepair`):
+    /// until the client says it has that frame (or gave up on it), or the
+    /// wait runs out.
+    #[test]
+    fn one_repair_in_flight() {
+        let said = |frame: u32| Feedback { resolved_frame: Some(frame), ..fb(10_000, 5_000, 0, 0) };
+        let mut r = RateController::new(Limits { start_bps: 2_000_000, ..Limits::default() });
+        for _ in 0..12 {
+            r.note_sent(1_000, 1_100);
+        }
+        r.update(&said(9), 50, 0);
+        assert!(!r.collapse_repair_request(10), "none sent yet");
+        // Frame 10 lost; 11 is the repair, 100 KB at 2 Mbit/s: 400 ms to
+        // cross.
+        r.note_repair(11, 100_000, 20);
+        assert!(r.collapse_repair_request(120));
+        r.update(&said(9), 50, 150);
+        assert!(r.collapse_repair_request(280));
+        // The client has it: the next loss's request is answered.
+        r.update(&said(11), 50, 300);
+        assert!(!r.collapse_repair_request(310));
+        assert_eq!(r.take_repairs_collapsed(), 2);
+        // One never heard of again: waited for its time (a little under
+        // 400 ms: the rate has grown since).
+        r.note_sent(1_000, 1_100);
+        r.note_repair(12, 100_000, 400);
+        assert!(r.collapse_repair_request(700));
+        assert!(!r.collapse_repair_request(810));
+        // A small one on a path with no queue is there before the client
+        // asks again (100 ms at least): nothing to absorb.
+        r.note_repair(13, 4_000, 1_000);
+        assert!(!r.collapse_repair_request(1_100));
+        // Switched off, or from a client that doesn't say: every request.
+        let mut r = RateController::new(Limits::default());
+        r.set_switches(Switches { one_repair: false, ..Switches::default() });
+        r.update(&said(9), 50, 0);
+        r.note_repair(11, 1_000_000, 20);
+        assert!(!r.collapse_repair_request(100));
+        let mut r = RateController::new(Limits::default());
+        r.update(&fb(10_000, 5_000, 0, 0), 50, 0);
+        r.note_repair(11, 1_000_000, 20);
+        assert!(!r.collapse_repair_request(100));
+    }
+
     #[test]
     fn long_delay_bumps_on_an_idle_stream_are_not_congestion() {
         let mut r = RateController::new(Limits { start_bps: 60_000_000, ..Limits::default() });
@@ -1583,7 +2319,7 @@ mod tests {
     /// little sent, sees the queue it left draining. That queue is ours.
     #[test]
     fn the_queue_a_burst_leaves_behind_backs_off() {
-        let mut r = RateController::new(Limits::default());
+        let mut r = plain(Limits::default());
         let before = r.bitrate_bps();
         r.update(&fb(before as u64 / 8 / 20 * 3, 5_000, 0, 0), 50, 0);
         r.update(&fb(2_000, 5_000 + 60_000, 0, 0), 50, 50);
@@ -1592,7 +2328,7 @@ mod tests {
 
     #[test]
     fn loss_raises_fec_and_a_lost_frame_cuts_rate() {
-        let mut r = RateController::new(Limits::default());
+        let mut r = plain(Limits::default());
         for t in 0..20 {
             r.update(&fb(10_000, 5_000, 0, 8), 50, t * 50);
         }
@@ -1618,7 +2354,7 @@ mod tests {
 
     #[test]
     fn a_lost_frame_cuts_in_encoder_terms_despite_heavy_fec() {
-        let mut r = RateController::new(Limits::default());
+        let mut r = plain(Limits::default());
         let before = r.bitrate_bps() as f64;
         // Everything sent gets through, but half of it is parity and headers
         // (an idle budget, so the bitrate holds still meanwhile).
@@ -1637,12 +2373,16 @@ mod tests {
 
     #[test]
     fn a_growing_queue_is_not_floored_by_delivered_bytes() {
-        let mut r = RateController::new(Limits::default());
-        r.update(&fb(10_000, 5_000, 0, 0), 50, 0);
-        let before = r.bitrate_bps() as f64;
-        let delivered = (before / 8.0 / 20.0) as u64; // the whole budget arrives…
-        r.update(&fb(delivered, 5_000 + 40_000, 0, 0), 50, 50); // …but queued
-        assert!((r.bitrate_bps() as f64) <= before * 0.76);
+        for noisy_path in [false, true] {
+            let mut r = RateController::new(Limits::default());
+            r.set_switches(Switches { noisy_path, ..Switches::default() });
+            r.update(&fb(10_000, 5_000, 0, 0), 50, 0);
+            let before = r.bitrate_bps() as f64;
+            let delivered = (before / 8.0 / 20.0) as u64; // the whole budget arrives…
+            r.update(&late(delivered, 5_000 + 35_000, 5_000 + 40_000), 50, 50); // …but queued
+            r.update(&late(delivered, 5_000 + 35_000, 5_000 + 40_000), 50, 100);
+            assert!((r.bitrate_bps() as f64) <= before * 0.76, "noisy_path={noisy_path}");
+        }
     }
 
     #[test]
@@ -1698,7 +2438,7 @@ mod tests {
     /// resting rate within seconds, not stuck low for the next motion.
     #[test]
     fn an_idle_stream_recovers_its_resting_rate() {
-        let mut r = RateController::new(Limits::default());
+        let mut r = plain(Limits::default());
         let start = r.bitrate_bps();
         for t in 0..4 {
             r.update(&fb(3_000, 5_000, 1, 0), 50, t * 50);
@@ -1744,12 +2484,12 @@ mod tests {
             }
             (cut, r.bitrate_bps())
         };
-        let (cut, held) = run(true, Switches::default());
+        let (cut, held) = run(true, PLAIN);
         assert!(cut < 10_000_000, "{cut}");
         assert_eq!(held, cut, "paused: held");
-        let (_, drifted) = run(true, Switches { pause_hold: false, ..Switches::default() });
+        let (_, drifted) = run(true, Switches { pause_hold: false, ..PLAIN });
         assert_eq!(drifted, 53_000_000, "switched off: back to resting, as before");
-        let (_, still) = run(false, Switches::default());
+        let (_, still) = run(false, PLAIN);
         assert_eq!(still, 53_000_000, "a still screen, not paused: recovers");
     }
 
@@ -1759,7 +2499,7 @@ mod tests {
     /// the floor).
     #[test]
     fn the_first_keyframes_queue_is_cut_for_once() {
-        let mut r = RateController::new(Limits::default());
+        let mut r = plain(Limits::default());
         let start = r.bitrate_bps() as f64;
         r.note_keyframe(0, 400_000, 0);
         for t in 1..=8u64 {
@@ -1774,11 +2514,19 @@ mod tests {
     /// it off (that queue is ours).
     #[test]
     fn a_queue_under_load_still_backs_off() {
-        let mut r = RateController::new(Limits::default());
+        let mut r = plain(Limits::default());
         let before = r.bitrate_bps();
         let full = before as u64 / 8 / 20;
         r.update(&fb(full, 5_000, 0, 0), 50, 0);
         r.update(&fb(full, 5_000 + 15_000, 0, 0), 50, 50);
+        assert!(r.bitrate_bps() < before);
+        // Off the host's network: once it has stayed a second window.
+        let mut r = RateController::new(Limits::default());
+        r.update(&fb(full, 5_000, 0, 0), 50, 0);
+        let before = r.bitrate_bps();
+        r.update(&late(full, 5_000 + 12_000, 5_000 + 15_000), 50, 50);
+        assert_eq!(r.bitrate_bps(), before);
+        r.update(&late(full, 5_000 + 12_000, 5_000 + 15_000), 50, 100);
         assert!(r.bitrate_bps() < before);
     }
 
@@ -1788,7 +2536,7 @@ mod tests {
     /// rule ignored it; the bitrate climbed back to 20 Mbps.
     #[test]
     fn a_standing_queue_on_a_quiet_stream_backs_off_until_it_drains() {
-        let mut r = RateController::new(Limits::default());
+        let mut r = plain(Limits::default());
         let start = r.bitrate_bps() as f64;
         for t in 0..20 {
             r.update(&fb(3_000, 5_500, 0, 0), 50, t * 50);
@@ -1826,7 +2574,7 @@ mod tests {
         assert_eq!(r.bitrate_bps() as f64, start);
         // Switched off: back up within the 20 s.
         let mut r = RateController::new(Limits::default());
-        r.set_switches(Switches { grow_cap: false, ..Switches::default() });
+        r.set_switches(Switches { grow_cap: false, ..PLAIN });
         let mut t = 0;
         for i in 0..680i64 {
             let q = if (20..220).contains(&i) { 5_000 + (300_000 + (i - 20) * 20_000).min(3_000_000) } else { 5_000 };
@@ -1842,7 +2590,7 @@ mod tests {
     /// it's the baseline and the rate comes back.
     #[test]
     fn a_longer_path_becomes_the_baseline() {
-        let mut r = RateController::new(Limits::default());
+        let mut r = plain(Limits::default());
         let start = r.bitrate_bps();
         for t in 0..20 {
             r.update(&fb(3_000, 5_500, 0, 0), 50, t * 50);
@@ -2219,7 +2967,7 @@ mod tests {
             let cuts = r.take_cuts();
             cuts[CUT_QUEUE] + cuts[CUT_SOFT]
         };
-        let on = Switches::default();
+        let on = PLAIN;
         let off = Switches { key_queue_once: false, ..on };
         for lan in [false, true] {
             assert!(run(on, true, lan) <= 2, "lan={lan}: {}", run(on, true, lan));
@@ -2317,7 +3065,7 @@ mod tests {
     /// on a clear path recovers to the resting rate as a fresh one would.
     #[test]
     fn a_warm_start_retunes_after_30_s() {
-        let mut r = RateController::new(Limits::default());
+        let mut r = plain(Limits::default());
         r.warm_start(600_000);
         let mut t = 0;
         while t * 50 < WARM_RETUNE_MS - 500 {
@@ -2340,8 +3088,9 @@ mod tests {
         // A 1.5 Mbps link: the stream uses its budget, queues past it.
         for _ in 0..600 {
             let used = r.bitrate_bps().min(1_500_000) as u64 / 8 / 20;
-            let q = if r.bitrate_bps() > 1_500_000 { 40_000 } else { 0 };
-            r.update(&fb(used, 5_000 + q, 0, 0), 50, t * 50);
+            // (Its first frames before any queue: the baseline.)
+            let q = if r.bitrate_bps() > 1_500_000 && t > 2 { 40_000 } else { 0 };
+            r.update(&late(used, 5_000 + q * 3 / 4, 5_000 + q), 50, t * 50);
             t += 1;
         }
         let s = r.sustained_bps().unwrap();
@@ -2433,6 +3182,62 @@ mod tests {
         /// The frame rate follows the bitrate as office mode's does (down to
         /// 10 fps; see [`FrameRate::follow_office`]).
         office: bool,
+        /// The path loses and holds up frames whatever is sent (see [`Noise`]).
+        noise: Option<Noise>,
+    }
+
+    /// A path across the internet with Wi-Fi at an end, as measured from the
+    /// host to a laptop over Tailscale's direct route (echoes every 20 ms for
+    /// a minute: round trips of 67 ms at best, 81 at p90, 161 at p99; over
+    /// 30 ms late 0.8 times a second, one time in ten for 260 ms or more),
+    /// and as the host's log counted that client's lost frames (0.2-0.8 a
+    /// second, the same at 0.3 Mbit/s as at 4). None of it is the stream's.
+    #[derive(Clone, Copy)]
+    struct Noise {
+        /// Fades a second: every frame sent within one (µs long) is lost,
+        /// parity and all.
+        fades_per_s: f64,
+        fade_us: u64,
+        /// Holds a second: the path lets nothing through for 30-170 ms, then
+        /// all of it at once.
+        holds_per_s: f64,
+        /// Stretches a minute of 30-100 ms more delay for 200-600 ms.
+        plateaus_per_min: f64,
+    }
+
+    impl Noise {
+        const WAN_WIFI: Noise = Noise { fades_per_s: 0.5, fade_us: 40_000, holds_per_s: 0.7, plateaus_per_min: 5.0 };
+
+        /// Its events over `secs`, in order: fades and holds (from, to), and
+        /// plateaus (from, to, the delay more).
+        #[allow(clippy::type_complexity)]
+        fn schedule(&self, secs: u64, seed: u64) -> (Vec<(u64, u64)>, Vec<(u64, u64)>, Vec<(u64, u64, u64)>) {
+            let end = secs * 1_000_000;
+            let times = |per_s: f64, salt: u64| {
+                let mut out = Vec::new();
+                if per_s <= 0.0 {
+                    return out;
+                }
+                let (mut at, mut i) = (0.0f64, 0u64);
+                loop {
+                    // (Exponential gaps.)
+                    let u = (draw(i, salt + seed * 131) % 1_000_000) as f64 / 1e6;
+                    at += -(1.0 - u).ln() / per_s * 1e6;
+                    i += 1;
+                    if at >= end as f64 {
+                        return out;
+                    }
+                    out.push((at as u64, i));
+                }
+            };
+            let fades = times(self.fades_per_s, 11).into_iter().map(|(a, _)| (a, a + self.fade_us)).collect();
+            let holds = times(self.holds_per_s, 13).into_iter().map(|(a, i)| (a, a + 30_000 + draw(i, 17 + seed) % 140_000)).collect();
+            let plateaus = times(self.plateaus_per_min / 60.0, 19)
+                .into_iter()
+                .map(|(a, i)| (a, a + 200_000 + draw(i, 23 + seed) % 400_000, 30_000 + draw(i, 29 + seed) % 70_000))
+                .collect();
+            (fades, holds, plateaus)
+        }
     }
 
     impl Setup {
@@ -2462,6 +3267,10 @@ mod tests {
                     exact_ack: false,
                     tail_repair: false,
                     key_queue_once: false,
+                    noisy_path: false,
+                    one_repair: false,
+                    brink: false,
+                    stall_stays: false,
                 },
                 fps_follow: false,
                 warm_bps: None,
@@ -2477,6 +3286,7 @@ mod tests {
                 listen: 1,
                 seed: 0,
                 office: false,
+                noise: None,
             }
         }
 
@@ -2497,6 +3307,7 @@ mod tests {
                 listen: 1,
                 seed: 0,
                 office: false,
+                noise: None,
             }
         }
     }
@@ -2691,6 +3502,8 @@ mod tests {
         let (mut awaiting, mut last_request) = (true, None::<u64>);
         let (mut win, mut delay_sum, mut window_start) = (Feedback::default(), 0i64, 0u64);
         let mut floor = crate::video::DelayFloor::default();
+        let (fades, holds, plateaus) = setup.noise.map(|n| n.schedule(secs, setup.seed)).unwrap_or_default();
+        let (mut fade_i, mut hold_i, mut plateau_i) = (0, 0, 0);
         for t in (0..secs * 1_000_000).step_by(1_000) {
             let now_ms = t / 1000;
             if t % 1_000_000 == 0 {
@@ -2775,16 +3588,32 @@ mod tests {
                     }
                     let pacer_free = host_start + (on_wire as f64 * 8e6 / pace) as u64;
                     pacing.push_back((host_start, pacer_free, on_wire));
+                    // The path's own trouble: a hold keeps everything back
+                    // until it ends, a fade takes the frame.
+                    while holds.get(hold_i).is_some_and(|h| h.1 <= host_start) {
+                        hold_i += 1;
+                    }
+                    if let Some(h) = holds.get(hold_i).filter(|h| h.0 <= host_start) {
+                        free_at = free_at.max(h.1);
+                    }
+                    while fades.get(fade_i).is_some_and(|f| f.1 <= host_start) {
+                        fade_i += 1;
+                    }
+                    let faded = fades.get(fade_i).is_some_and(|f| f.0 <= host_start);
+                    while plateaus.get(plateau_i).is_some_and(|p| p.1 <= host_start) {
+                        plateau_i += 1;
+                    }
+                    let plateau = plateaus.get(plateau_i).filter(|p| p.0 <= host_start).map_or(0, |p| p.2);
                     let start = free_at.max(host_start);
                     // (The radio's queue full: the frame's gone.)
-                    let dropped = setup.buffer_us.is_some_and(|b| start.saturating_sub(host_start) > b);
+                    let dropped = faded || setup.buffer_us.is_some_and(|b| start.saturating_sub(host_start) > b);
                     if dropped {
                         run.lost += 1;
                         run.lost_at.push(now_ms);
                         lost.push_back(t + one_way);
                     } else {
                     free_at = (start + (on_wire as f64 * 8e6 / capacity(now_ms)) as u64).max(pacer_free);
-                    let bump = if setup.wifi && setup.bumps { wifi_bump(t.wrapping_add(setup.seed * 7_919)) } else { 0 };
+                    let bump = plateau + if setup.wifi && setup.bumps { wifi_bump(t.wrapping_add(setup.seed * 7_919)) } else { 0 };
                     // (A dozing radio's frames wait from when they reach the
                     // access point; at the beacon all that's waiting comes.)
                     let ap = start + one_way + bump;
@@ -2887,7 +3716,9 @@ mod tests {
         let link = |_| 600_000_000.0;
         let phases = [(0, 10_000), (10_000, 30_000)];
         let wifi = Setup { wifi: true, ..Setup::after() };
-        let unmeasured = simulate(wifi, 30, link);
+        // (As any path the host has no link reading for was taken, before
+        // `noisypath`.)
+        let unmeasured = simulate(Setup { switches: PLAIN, ..wifi }, 30, link);
         let measured = simulate(Setup { lan: true, ..wifi }, 30, link);
         let median = |r: &Run| {
             let mut t = r.targets[10..].to_vec();
@@ -2925,9 +3756,9 @@ mod tests {
     fn lan_congestion_still_backs_off() {
         let link = |ms: u64| if (10_000..20_000).contains(&ms) { 20_000_000.0 } else { 600_000_000.0 };
         let phases = [(10_000, 20_000), (20_000, 30_000)];
-        let wifi = Setup { wifi: true, ..Setup::after() };
+        let wifi = Setup { wifi: true, switches: PLAIN, ..Setup::after() };
         let unmeasured = simulate(wifi, 30, link);
-        // (Today's controller where it gets going: a wired LAN, no bumps.)
+        // (The controller where it gets going: a wired LAN, no bumps.)
         let wired = simulate(Setup { bumps: false, ..wifi }, 30, link);
         let measured = simulate(Setup { lan: true, ..wifi }, 30, link);
         unmeasured.print("congested lan, unmeasured", &phases);
@@ -2987,7 +3818,9 @@ mod tests {
         let no_gap = without(Switches { gap_cut: false, ..Switches::default() });
         let slow = without(Switches { slow_pace: true, ..Switches::default() });
         let after = simulate(Setup::after(), 60, link);
+        let plain = without(PLAIN);
         before.print("before", &phases);
+        plain.print("after, noisypath off", &phases);
         no_drain.print("after, drain off", &phases);
         no_gap.print("after, gapcut off", &phases);
         slow.print("after, slowpace on", &phases);
@@ -3000,6 +3833,10 @@ mod tests {
             settle(&after)
         );
         assert!(settle(&after) < settle(&no_drain));
+        // (A rate that uses the 6 Mbit/s has more on its way when they go:
+        // the stall's rule keeps that to what a round trip takes to show —
+        // see `a_link_gone_to_a_fraction`.)
+        assert!(settle(&after) <= 4_000, "{}", settle(&after));
         assert!(after.stats(20_000, 30_000).1 < no_drain.stats(20_000, 30_000).1);
         assert!(after.stats(20_000, 30_000).1 < no_gap.stats(20_000, 30_000).1);
         assert!(after.stats(20_000, 30_000).1 < before.stats(20_000, 30_000).1);
@@ -3009,9 +3846,9 @@ mod tests {
     /// doesn't ratchet a slow stream down; switched off, it does.
     #[test]
     fn relay_jitter_does_not_ratchet_a_slow_stream() {
-        let run = |soft_slow| {
+        let run = |switches: Switches| {
             let mut r = RateController::new(Limits::default());
-            r.set_switches(Switches { soft_slow, ..Switches::default() });
+            r.set_switches(switches);
             r.warm_start(1_000_000);
             for t in 0..20 {
                 r.update(&fb(3_000, 5_500, 0, 0), 50, t * 50);
@@ -3023,9 +3860,12 @@ mod tests {
             }
             r.bitrate_bps()
         };
-        let (on, off) = (run(true), run(false));
+        let (on, off) = (run(PLAIN), run(Switches { soft_slow: false, ..PLAIN }));
         assert!(on >= 1_000_000, "{on}");
         assert!(off < 800_000, "{off}");
+        // (Off the host's network a queue has to stay to count, at any rate.)
+        let noisy = run(Switches { soft_slow: false, ..Switches::default() });
+        assert!(noisy >= 1_000_000, "{noisy}");
     }
 
     /// An office screen on the 1 Mbps relay: idle but for a 3 s scroll at
@@ -3035,22 +3875,187 @@ mod tests {
         let link = |_| 1_000_000.0;
         let scroll: fn(u64) -> bool = |ms| (25_000..28_000).contains(&ms) || (50_000..53_000).contains(&ms);
         let phases = [(25_000, 30_000), (50_000, 55_000)];
-        let office = Setup { active: Some(scroll), ..Setup::after() };
-        let off = Switches { grow_cap: false, ..Switches::default() };
+        // (The rules every path had: `noisypath` holds an idle stream to
+        // what the path has carried too, with or without it.)
+        let office = Setup { active: Some(scroll), switches: PLAIN, ..Setup::after() };
+        let off = Switches { grow_cap: false, ..PLAIN };
         let mut worse = 0.0;
         for (name, warm) in [("cold", None), ("warm", Some(1_000_000))] {
             let on = simulate(Setup { warm_bps: warm, ..office }, 60, link);
             let no = simulate(Setup { warm_bps: warm, switches: off, ..office }, 60, link);
+            let noisy = simulate(Setup { warm_bps: warm, switches: Switches::default(), ..office }, 60, link);
             no.print(&format!("{name}, growcap off"), &phases);
             on.print(&format!("{name}, growcap on"), &phases);
+            noisy.print(&format!("{name}, noisypath"), &phases);
             for &(a, b) in &phases {
                 let (p_on, p_no) = (on.stats(a, b).1, no.stats(a, b).1);
                 assert!(p_on <= p_no * 1.05, "{name} {a}: {p_on} vs {p_no}");
+                // (A scroll's first frames lead what has arrived: the half
+                // second's gap cut every scroll at its start, which on this
+                // link is right. A queue that has stayed takes longer.)
+                assert!(noisy.stats(a, b).1 <= p_on + 60.0, "{name} {a}: {} vs {p_on}", noisy.stats(a, b).1);
                 worse += p_no - p_on;
             }
         }
         assert!(worse > 0.0);
     }
+    /// What a run's cuts were, a second.
+    fn cuts_per_s(r: &Run, secs: u64) -> String {
+        CUT_NAMES.iter().zip(r.cuts).filter(|c| c.1 > 0).map(|(n, c)| format!("{n} {:.2}", c as f64 / secs as f64)).collect::<Vec<_>>().join(", ")
+    }
+
+    /// A laptop on its Wi-Fi reached over Tailscale's direct route (the path
+    /// as measured, see [`Noise`]; 10 Mbit/s assumed), a game and an office
+    /// screen scrolled a second in five: the path's own losses and delays
+    /// held both at the floor. With `noisypath` they use the path — pictures
+    /// a little later for it, the queue a stream that uses its link has. And
+    /// on a clean path an office stream is no longer cut at every scroll.
+    #[test]
+    fn a_noisy_path_is_not_a_slow_one() {
+        let link = |_| 10_000_000.0;
+        let phases = [(0, 20_000), (20_000, 60_000)];
+        let scroll: fn(u64) -> bool = |ms| ms % 5_000 < 1_000;
+        let game = Setup { noise: Some(Noise::WAN_WIFI), ..Setup::after() };
+        let office = Setup { active: Some(scroll), office: true, ..game };
+        for (name, setup) in [
+            ("game", game),
+            ("office", office),
+            ("office, warm at 700 kbps", Setup { warm_bps: Some(700_000), ..office }),
+            ("office, clean path", Setup { noise: None, ..office }),
+        ] {
+            let off = simulate(Setup { switches: PLAIN, ..setup }, 60, link);
+            let on = simulate(setup, 60, link);
+            off.print(&format!("{name}, noisypath off"), &phases);
+            on.print(&format!("{name}, noisypath on"), &phases);
+            let (rate_on, rate_off) = (on.medians(20_000, 60_000).0, off.medians(20_000, 60_000).0);
+            println!("    median target 20-60 s: {} → {} kbps", rate_off / 1000, rate_on / 1000);
+            println!("    cuts a second: {} → {}", cuts_per_s(&off, 60), cuts_per_s(&on, 60));
+            assert!(rate_off < 1_500_000, "{name}: {rate_off}");
+            assert!(rate_on >= 4_000_000, "{name}: {rate_on}");
+            let (s_on, s_off) = (on.stats(20_000, 60_000), off.stats(20_000, 60_000));
+            // (A cut that lands where the frame rate halves shows half the
+            // frames for the seconds until the rate is back: an office
+            // stream's 50-59 from one run of the path's trouble to the next,
+            // 56 over twelve of them with `brink` or without.)
+            assert!(s_on.2 >= 50.0 && s_on.2 >= s_off.2, "{name}: {} fps, {} before", s_on.2, s_off.2);
+            assert!(s_on.1 <= s_off.1 + 60.0, "{name}: p95 {} ms, {} before", s_on.1, s_off.1);
+        }
+    }
+
+    /// A link the stream can fill (a clean one, a game): climbing back into
+    /// it at 2% a window put a quarter second of pictures 50 ms late every
+    /// 2 s. With `brink` the last tenth is climbed gently, and the queue that
+    /// shows the link's end is a fraction of that. On a path with its own
+    /// trouble (see [`Noise`]) the rate isn't lower for it.
+    #[test]
+    fn a_full_link_is_climbed_gently() {
+        let pct = |v: &mut Vec<f64>, p: usize| {
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            v[(v.len() * p / 100).min(v.len() - 1)]
+        };
+        // The median target, and pictures' p50 / p90 / p95 latency (ms),
+        // 20-120 s in, over four runs of the path's trouble.
+        let measure = |switches: Switches, noise: Option<Noise>, link: f64| {
+            let (mut rate, mut lat) = (0.0, Vec::new());
+            for seed in 0..4 {
+                let run = simulate(Setup { switches, noise, seed, ..Setup::after() }, 120, move |_| link);
+                rate += run.medians(20_000, 120_000).0 as f64 / 4.0;
+                lat.extend(run.window(20_000, 120_000).iter().map(|s| s.1));
+            }
+            (rate, pct(&mut lat, 50), pct(&mut lat, 90), pct(&mut lat, 95))
+        };
+        let (on, off) = (Switches::default(), Switches { brink: false, ..Switches::default() });
+        for link in [2e6, 5e6, 10e6, 50e6] {
+            for (name, noise) in [("clean", None), ("noisy", Some(Noise::WAN_WIFI))] {
+                let (a, b) = (measure(off, noise, link), measure(on, noise, link));
+                println!(
+                    "{name} {:>2} Mbit/s: target {:>5.0} → {:>5.0} kbps, pictures p50 {:.0} → {:.0}, p90 {:.0} → {:.0}, p95 {:.0} → {:.0} ms",
+                    link / 1e6,
+                    a.0 / 1000.0,
+                    b.0 / 1000.0,
+                    a.1,
+                    b.1,
+                    a.2,
+                    b.2,
+                    a.3,
+                    b.3
+                );
+                if noise.is_none() {
+                    assert!(b.2 <= a.2 - 15.0, "{link}: p90 {} ms, {} without", b.2, a.2);
+                    // (A fuller link takes each frame longer to cross: at
+                    // 2 Mbit/s and 20 fps, 5 ms more for a rate 13% higher.)
+                    assert!(b.1 <= a.1 + 6.0, "{link}: p50 {} ms, {} without", b.1, a.1);
+                    assert!(b.0 >= a.0 * 0.9, "{link}: {} bps, {} without", b.0, a.0);
+                } else {
+                    assert!(b.0 >= a.0 * 0.97, "{link}: {} bps, {} without", b.0, a.0);
+                    assert!(b.3 <= a.3 + 8.0, "{link}: p95 {} ms, {} without", b.3, a.3);
+                }
+            }
+        }
+    }
+
+    /// A link gone to a fraction (Tailscale's direct route to its relay: 6
+    /// Mbit/s to 0.8), at ten moments of the rate's climb: with `stallstays`
+    /// the stall lasts until the cut that's due, where it was over in 100 ms
+    /// and the full rate went on for 200 more. And a link that only fades a
+    /// moment (to a tenth or a fifth, 0.2-1.5 s) is no worse off for it.
+    #[test]
+    fn a_link_gone_to_a_fraction() {
+        let (on, off) = (Switches::default(), Switches { stall_stays: false, ..Switches::default() });
+        // Until pictures are within 250 ms again (ms), and their mean lag in
+        // the 10 s after (ms), over the ten.
+        let drops = |switches: Switches| {
+            let (mut settle, mut lag) = (0.0, 0.0);
+            for k in 0..10u64 {
+                let at = 20_000 + k * 300;
+                let link = move |ms: u64| if (at..at + 30_000).contains(&ms) { 800_000.0 } else { 6_000_000.0 };
+                let run = simulate(Setup { switches, ..Setup::after() }, 60, link);
+                settle += run.settled(at, 250.0).unwrap().saturating_sub(at) as f64 / 10.0;
+                lag += run.stats(at, at + 10_000).0 / 10.0;
+            }
+            (settle, lag)
+        };
+        let (a, b) = (drops(off), drops(on));
+        println!("6 → 0.8 Mbit/s: pictures within 250 ms again after {:.0} → {:.0} ms, mean lag in the 10 s after {:.0} → {:.0} ms", a.0, b.0, a.1, b.1);
+        assert!(b.0 <= a.0 - 1_000.0, "{} ms, {} without", b.0, a.0);
+        assert!(b.1 <= a.1 * 0.6, "{} ms, {} without", b.1, a.1);
+        // A fade: the mean lag of the 5 s after it began (ms), the cuts in
+        // them, and the median target of the 5 s after its first second.
+        let fades = |switches: Switches, full: f64, share: f64, len: u64| {
+            let (mut lag, mut cuts, mut rate) = (0.0, 0.0, 0.0);
+            for k in 0..6u64 {
+                let at = 20_000 + k * 170;
+                let link = move |ms: u64| if (at..at + len).contains(&ms) { full * share } else { full };
+                let run = simulate(Setup { switches, ..Setup::after() }, 40, link);
+                lag += run.stats(at, at + 5_000).0 / 6.0;
+                cuts += run.cut_at.iter().filter(|t| **t >= at && **t < at + 5_000).count() as f64 / 6.0;
+                rate += run.medians(at + 1_000, at + 6_000).0 as f64 / 6.0;
+            }
+            (lag, cuts, rate)
+        };
+        for full in [6e6, 20e6] {
+            for share in [0.1, 0.2] {
+                for len in [200, 400, 800, 1_500] {
+                    let (a, b) = (fades(off, full, share, len), fades(on, full, share, len));
+                    println!(
+                        "{:>2} Mbit/s at {:.0}% for {len:>4} ms: lag {:>4.0} → {:>4.0} ms, cuts {:.1} → {:.1}, target after {:.1} → {:.1} Mbit/s",
+                        full / 1e6,
+                        share * 100.0,
+                        a.0,
+                        b.0,
+                        a.1,
+                        b.1,
+                        a.2 / 1e6,
+                        b.2 / 1e6
+                    );
+                    assert!(b.0 <= a.0 + 5.0, "{full} {share} {len}: lag {} ms, {} without", b.0, a.0);
+                    assert!(b.1 <= a.1 + 0.6, "{full} {share} {len}: {} cuts, {} without", b.1, a.1);
+                    assert!(b.2 >= a.2 * 0.8, "{full} {share} {len}: {} bps, {} without", b.2, a.2);
+                }
+            }
+        }
+    }
+
     // ---- A laptop's Wi-Fi uplink, probes timed through it -------------------
 
     /// The AX210 laptop host's uplink to a wired desktop: 200-400 Mbit/s of

@@ -1533,7 +1533,7 @@ fn stream_inner(
     let mut settle_boost = crate::host_ab::ab("settleboost", true);
     // Trickling (see TRICKLE_AFTER_INPUT_US).
     let mut trickle = Trickle::default();
-    let mut ltr = Ltr::new(0, crate::host_ab::ab("repairok", true));
+    let mut ltr = Ltr::new(0, crate::host_ab::ab("repairok", true), crate::host_ab::ab("ltrkeep", true));
     // The frame rate follows the bitrate (`fpsfollow`), and the rate it
     // follows to now; drain mode as last logged; when the switches were last
     // read, and the path's rate last remembered.
@@ -1938,9 +1938,9 @@ fn stream_inner(
         // queue drains or a slow keyframe crosses (see `RateController`):
         // frames skipped before they're encoded, so every reference holds.
         let now_ms = qpc_us() / 1000;
-        let (bps_now, drain) = {
+        let (bps_now, drain, stalled) = {
             let r = shared.rate.lock().unwrap();
-            (r.bitrate_bps(), r.drain_fps(now_ms))
+            (r.bitrate_bps(), r.drain_fps(now_ms), r.stalled())
         };
         let (sw, sh) = cap.stream;
         let pixels = sw as u64 * sh as u64;
@@ -1957,12 +1957,14 @@ fn stream_inner(
         untrickled_us = untrickled_us.max(1_000_000 / enc_fps.max(1) as u64);
         // A still picture re-encoded sharper (see sharpen_left).
         let sharpen = sharpens(office, game_sharpen, bps_now, pixels, enc_fps);
-        if drain.is_some() != drain_logged.is_some() {
-            match drain {
+        // (A stall's moment isn't logged: the perf line counts them.)
+        let drain_to_log = drain.filter(|_| !stalled);
+        if drain_to_log.is_some() != drain_logged.is_some() {
+            match drain_to_log {
                 Some(d) => tracing::info!(fps = d, kbps = bps_now / 1000, "drain mode: a queue stands on the path (or a keyframe crawls over it)"),
                 None => tracing::info!("drain mode over"),
             }
-            drain_logged = drain;
+            drain_logged = drain_to_log;
         }
         if let Some(d) = drain {
             pace_us = pace_us.max(1_000_000 / d.max(1) as u64);
@@ -2222,7 +2224,7 @@ fn stream_inner(
         // the newest the client has (else a keyframe). After the bitrate
         // (a rebuilt encoder has none of the old one's).
         if ltr.encoder != enc.id {
-            ltr = Ltr::new(enc.id, crate::host_ab::ab("repairok", true));
+            ltr = Ltr::new(enc.id, crate::host_ab::ab("repairok", true), crate::host_ab::ab("ltrkeep", true));
         }
         let acked = shared.ltr_acked.load(Ordering::Relaxed);
         if acked != u32::MAX {
@@ -2235,7 +2237,11 @@ fn stream_inner(
                 // link > 200 ms (switch `introfresh`); a keyframe the client
                 // asked for (want_key) stays a keyframe.
                 let gradual = enc.request_recovery(enc.prefers_gradual());
-                tracing::info!(gradual, "frames lost and no reference the client has: {}", if gradual { "a gradual refresh" } else { "a keyframe" });
+                // (Which of the two it was, when a loss brought it: nothing
+                // kept that the client is known to hold, or repairs that
+                // don't take. Empty: a keyframe that was coming anyway.)
+                let why = if recover && !want_key && enc.ltr { ltr.key_why } else { "" };
+                tracing::info!(gradual, why, "frames lost and no reference the client has: {}", if gradual { "a gradual refresh" } else { "a keyframe" });
             }
             LtrPlan::Encode { mark, from } => {
                 if let Some(slot) = mark {
@@ -2346,6 +2352,10 @@ fn stream_inner(
                 if out.keyframe {
                     r.note_keyframe(frame_id, out.data.len(), qpc_us() / 1000);
                 }
+                // (Likewise a repair: see `Switches::one_repair`.)
+                if recovery {
+                    r.note_repair(frame_id, out.data.len(), qpc_us() / 1000);
+                }
                 (r.parity_for_frame(out.data.len(), out.keyframe, recovery), r.pace_cap_bps(), r.probe_due(out.data.len(), qpc_us() / 1000), r.switches().interleave)
             };
             let data = packetize_shards(
@@ -2382,10 +2392,29 @@ fn stream_inner(
                 / 1000.0;
             // (Taken before the log line: a guard in its arguments lives to
             // the end of the statement, and a second lock() there deadlocks.)
-            let (keys_collapsed, cuts, link, tail_repairs) = {
+            let (keys_collapsed, cuts, link, tail_repairs, spared, stalls, rebased, repairs_collapsed, brink) = {
                 let mut r = shared.rate.lock().unwrap();
-                (r.take_collapsed(), r.take_cuts(), r.link_bps(), r.take_tail_repairs())
+                (
+                    r.take_collapsed(),
+                    r.take_cuts(),
+                    r.link_bps(),
+                    r.take_tail_repairs(),
+                    r.take_spared(),
+                    r.take_stalls(),
+                    r.take_rebased(),
+                    r.take_repairs_collapsed(),
+                    r.brink(qpc_us() / 1000),
+                )
             };
+            // What it didn't come down for, off the host's network (see
+            // `Switches::noisy_path`): "loss:3 queue:1".
+            let spared = rdp_hyper::rate::SPARED_NAMES
+                .iter()
+                .zip(spared)
+                .filter(|(_, n)| *n > 0)
+                .map(|(name, n)| format!("{name}:{n}"))
+                .collect::<Vec<_>>()
+                .join(" ");
             // Why the rate came down, if it did: "standing:2 gap:1".
             let cuts = rdp_hyper::rate::CUT_NAMES
                 .iter()
@@ -2408,10 +2437,18 @@ fn stream_inner(
                 enc_fps,
                 drain_fps = drain.unwrap_or(0),
                 keys_collapsed,
+                repairs_collapsed,
                 // (The newest frame lost in part before a still screen, and
                 // repaired: see `RateController::tail_unresolved`.)
                 tail_repairs,
                 cuts,
+                spared,
+                // (Moments next to nothing sent arrived, and longer paths taken
+                // for the baseline: `NOISY_STALL_MS`, `NOISY_REBASE_MS`.)
+                stalls,
+                rebased,
+                // (The most the path carried lately: `Switches::brink`.)
+                brink_kbps = brink.map_or(0, |b| b as u64 / 1000),
                 link_mbps = link.map_or(0, |l| l / 1_000_000),
                 fec_pct = (fec * 100.0) as u32,
                 trickle_pct = perf.trickle_frames * 100 / frames.max(1),
@@ -2883,6 +2920,10 @@ fn rate_switches() -> rdp_hyper::rate::Switches {
         exact_ack: ab("exactack", true),
         tail_repair: ab("tailrepair", true),
         key_queue_once: ab("keyqonce", true),
+        noisy_path: ab("noisypath", true),
+        one_repair: ab("onerepair", true),
+        brink: ab("brink", true),
+        stall_stays: ab("stallstays", true),
     }
 }
 
@@ -3286,7 +3327,12 @@ fn receive_loop(
                     shared.wake();
                 }
                 Some(Control::Recover) => {
-                    if !shared.rate.lock().unwrap().collapse_keyframe_request(qpc_us() / 1000) {
+                    let now_ms = qpc_us() / 1000;
+                    let collapsed = {
+                        let mut r = shared.rate.lock().unwrap();
+                        r.collapse_keyframe_request(now_ms) || r.collapse_repair_request(now_ms)
+                    };
+                    if !collapsed {
                         shared.recover.store(true, Ordering::Relaxed);
                     }
                     shared.paused.store(false, Ordering::Relaxed);

@@ -70,6 +70,10 @@ pub(crate) struct Path {
     pub run_pkts: f64,
     /// The radio drops what would wait longer than this in its queue (µs).
     pub buffer_us: u64,
+    /// Holds: this many a second the path lets nothing through for 30 ms to
+    /// this long (µs), then all of it at once.
+    pub holds_per_s: f64,
+    pub hold_max_us: u64,
     pub lan: bool,
     /// The rate this client's path sustained last time (a warm start).
     pub warm_bps: Option<u32>,
@@ -88,6 +92,8 @@ impl Path {
         run_loss: 0.0,
         run_pkts: 0.0,
         buffer_us: 50_000,
+        holds_per_s: 0.0,
+        hold_max_us: 0,
         lan: true,
         warm_bps: None,
     };
@@ -114,8 +120,31 @@ impl Path {
         run_loss: 0.0,
         run_pkts: 0.0,
         buffer_us: 2_000_000,
+        holds_per_s: 0.0,
+        hold_max_us: 0,
         lan: false,
         warm_bps: Some(2_500_000),
+    };
+    /// A laptop on its Wi-Fi over Tailscale's direct route, as measured
+    /// (echoes every 20 ms for a minute, and the host's log of that client's
+    /// lost frames): 10 Mbit/s assumed, 35 ms each way, 0.4% of packets lost
+    /// at random, a 40 ms fade every two seconds, the path holding everything
+    /// for 30-170 ms 0.7 times a second.
+    pub const WAN_WIFI: Path = Path {
+        name: "Wi-Fi over Tailscale",
+        capacity_bps: 10e6,
+        one_way_us: 35_000,
+        loss: 0.004,
+        bursts_per_s: 0.5,
+        burst_us: 40_000.0,
+        burst_loss: 0.9,
+        run_loss: 0.0,
+        run_pkts: 0.0,
+        buffer_us: 500_000,
+        holds_per_s: 0.7,
+        hold_max_us: 170_000,
+        lan: false,
+        warm_bps: None,
     };
 }
 
@@ -131,6 +160,14 @@ pub(crate) enum Load {
     /// The office desktop looked at in glances: active 2 s, paused 3 s, a
     /// keyframe on each resume.
     Glances,
+    /// A picture that moves all the time, coded at the target rate (frames
+    /// 0.7-1.3 of its budget) and at the frame rate that follows it, as the
+    /// host does: what the rate is makes the stream. Never paused.
+    Stream,
+    /// 30 fps of 6-10 KB (~1.9 Mbit/s), never paused: a picture that moves
+    /// all the time and that a 3 Mbit/s relay carries, the same frames
+    /// whatever the host's rate (so two arms meet the same losses).
+    Movie,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -176,7 +213,13 @@ pub(crate) struct Tally {
     pub lost: u64,
     pub lost_keys: u64,
     pub keyframes: u64,
+    /// Of those, after a loss: with no reference the client was known to
+    /// hold, and as the third repair within a second.
+    pub keys_no_reference: u64,
+    pub keys_repairs: u64,
     pub repairs: u64,
+    /// The target rate, each second (bits per second).
+    pub targets: Vec<f64>,
     /// Each time the picture broke: ms until one was shown again.
     pub freezes: Vec<f64>,
     /// Each resume: ms to the first picture.
@@ -271,24 +314,28 @@ impl Tally {
         self.lost += o.lost;
         self.lost_keys += o.lost_keys;
         self.keyframes += o.keyframes;
+        self.keys_no_reference += o.keys_no_reference;
+        self.keys_repairs += o.keys_repairs;
         self.repairs += o.repairs;
+        self.targets.extend(o.targets);
         self.freezes.extend(o.freezes);
         self.resumes.extend(o.resumes);
         self.latency.extend(o.latency);
     }
 }
 
-/// The host's switches for a run: the rate controller's, and `repairok`
-/// (see [`Ltr::new`]).
+/// The host's switches for a run: the rate controller's, and `repairok` and
+/// `ltrkeep` (see [`Ltr::new`]).
 #[derive(Clone, Copy)]
 pub(crate) struct Arm {
     pub switches: Switches,
     pub repair_ok: bool,
+    pub keep_acked: bool,
 }
 
 impl Default for Arm {
     fn default() -> Self {
-        Self { switches: Switches::default(), repair_ok: true }
+        Self { switches: Switches::default(), repair_ok: true, keep_acked: true }
     }
 }
 
@@ -353,6 +400,20 @@ fn simulate(arm: Arm, load: Load, path: Path, secs: u64, seed: u64) -> Tally {
     }
     let mut office = Office::new(seed);
     let mut game = Rng(seed ^ 0x6A3E);
+    let mut frame_rate = crate::rate::FrameRate::default();
+    // The path's holds, the same in both arms.
+    let mut holds: VecDeque<(u64, u64)> = VecDeque::new();
+    if path.holds_per_s > 0.0 {
+        let mut h = Rng(seed ^ 0x401D5);
+        let mut at = 0.0;
+        loop {
+            at += -(1.0 - h.unit()).ln() / path.holds_per_s * 1e6;
+            if at >= (secs * 1_000_000) as f64 {
+                break;
+            }
+            holds.push_back((at as u64, at as u64 + h.range(30_000, path.hold_max_us.max(30_001))));
+        }
+    }
     // The radio's interference bursts, the same in both arms.
     let mut bursts: VecDeque<(u64, u64)> = VecDeque::new();
     if path.bursts_per_s > 0.0 {
@@ -368,7 +429,7 @@ fn simulate(arm: Arm, load: Load, path: Path, secs: u64, seed: u64) -> Tally {
         }
     }
     let cycle = if load == Load::Glances { (2_000_000u64, 3_000_000u64) } else { (8_000_000, 20_000_000) };
-    let paused_at = |t: u64| load != Load::Game && t % (cycle.0 + cycle.1) >= cycle.0;
+    let paused_at = |t: u64| !matches!(load, Load::Game | Load::Stream | Load::Movie) && t % (cycle.0 + cycle.1) >= cycle.0;
 
     let mut frames: Vec<Frame> = Vec::new();
     // The sender's queue: (when, frame, block, parity, body bytes, lost on
@@ -396,7 +457,7 @@ fn simulate(arm: Arm, load: Load, path: Path, secs: u64, seed: u64) -> Tally {
     // Long-term references: (frame, the client has it), two by turns.
     let t0 = Instant::now();
     let at = |t: u64| t0 + Duration::from_micros(t);
-    let mut ltr = Ltr::new(0, arm.repair_ok);
+    let mut ltr = Ltr::new(0, arm.repair_ok, arm.keep_acked);
     let mut was_paused = false;
     let mut resumed_at: Option<u64> = None;
 
@@ -434,7 +495,7 @@ fn simulate(arm: Arm, load: Load, path: Path, secs: u64, seed: u64) -> Tally {
                     }
                 }
                 Msg::Recover => {
-                    if !r.collapse_keyframe_request(now_ms) {
+                    if !r.collapse_keyframe_request(now_ms) && !r.collapse_repair_request(now_ms) {
                         recover = true;
                     }
                 }
@@ -452,29 +513,43 @@ fn simulate(arm: Arm, load: Load, path: Path, secs: u64, seed: u64) -> Tally {
                 // The pipeline was let go: a new encoder, a keyframe.
                 want_key = true;
                 recover = false;
-                ltr = Ltr::new(0, arm.repair_ok);
+                ltr = Ltr::new(0, arm.repair_ok, arm.keep_acked);
                 resumed_at = Some(t);
                 chain = false;
                 ltr_have = None;
             }
         }
+        if t % 1_000_000 == 0 {
+            tally.targets.push(r.bitrate_bps() as f64);
+        }
         if t >= next_capture {
             next_capture += FRAME_US;
+            let bps = r.bitrate_bps();
+            // (A 2250x1590 screen's frame rate for the rate, as the host's.)
+            let fps = if load == Load::Stream { frame_rate.follow(bps, 2250 * 1590, 60, now_ms) } else { 60 };
             let content = if paused {
                 None
+            } else if load == Load::Stream {
+                let budget = bps as u64 / 8 / fps as u64;
+                Some(game.range(budget * 7 / 10, budget * 13 / 10 + 1) as usize)
+            } else if load == Load::Movie {
+                ((t / FRAME_US) % 2 == 0).then(|| game.range(6_000, 10_000) as usize)
             } else if load != Load::Game {
                 office.frame(t)
             } else {
                 Some(game.range(30_000, 50_000) as usize)
             };
-            let interval = r.drain_fps(now_ms).map_or(0, |d| 1_000_000 / d as u64);
+            let interval = r.drain_fps(now_ms).map_or(0, |d| 1_000_000 / d as u64).max(if fps < 60 { 1_000_000 / fps as u64 } else { 0 });
             let due = last_encoded.is_none_or(|l| t + 2_000 >= l + interval);
-            let bps = r.bitrate_bps();
             let encode = !paused && (want_key || recover || content.is_some() && due);
             let pick = encode.then(|| {
                 let key_bytes = ((bps as f64 * 0.12 / 8.0) as usize).clamp(40_000, 300_000);
                 let id = frames.len();
                 let plan = ltr.plan(id as u64, recover, want_key, at(t));
+                if !want_key && matches!(plan, LtrPlan::Keyframe) {
+                    tally.keys_no_reference += (ltr.key_why == Ltr::WHY_NO_REFERENCE) as u64;
+                    tally.keys_repairs += (ltr.key_why == Ltr::WHY_REPAIRS) as u64;
+                }
                 let kind = match plan {
                     _ if want_key => Kind::Key,
                     LtrPlan::Keyframe => Kind::Key,
@@ -498,7 +573,10 @@ fn simulate(arm: Arm, load: Load, path: Path, secs: u64, seed: u64) -> Tally {
                         r.note_keyframe(id as u32, bytes, now_ms);
                         tally.keyframes += 1;
                     }
-                    Kind::Repair => tally.repairs += 1,
+                    Kind::Repair => {
+                        r.note_repair(id as u32, bytes, now_ms);
+                        tally.repairs += 1;
+                    }
                     Kind::Delta => {}
                 }
                 let fec = parity(&r, bytes, kind);
@@ -575,6 +653,12 @@ fn simulate(arm: Arm, load: Load, path: Path, secs: u64, seed: u64) -> Tally {
             let (at, id, b, par, body, lost) = sending.pop_front().unwrap();
             let on_link = (body + OVERHEAD + IP_UDP) as f64 * 8e6 / path.capacity_bps;
             tally.wire_bytes += (body + OVERHEAD + IP_UDP) as u64;
+            while holds.front().is_some_and(|h| h.1 <= at) {
+                holds.pop_front();
+            }
+            if let Some(h) = holds.front().filter(|h| h.0 <= at) {
+                free_at = free_at.max(h.1);
+            }
             let start = free_at.max(at);
             let (arrive, lost) = if start - at > path.buffer_us {
                 (at + path.one_way_us, true)
@@ -751,6 +835,15 @@ mod tests {
 
     const PATHS: [Path; 6] = [Path::CLEAN_LAN, Path::NEAR_CLEAN, Path::WIFI_RANDOM, Path::WIFI_BURSTY, Path::WIFI_FADES, Path::SLOW];
 
+    /// A picture that moves all the time on `path`: the game's 19 Mbit/s on
+    /// the LAN, 1.9 on the 3 Mbit/s relay. (Six times what the relay carries
+    /// is a stream no host sends, and what a queue 2 s deep does with it
+    /// differs between two arms by more than any switch: 3122 frames lost
+    /// or 591, by which frames a repair happened to be asked for.)
+    fn moving(path: Path) -> (Load, Path) {
+        (if path.lan { Load::Game } else { Load::Movie }, path)
+    }
+
     /// A frame of several blocks in turns: a run of losses costs each block
     /// a few. Keyframes (300 KB, five blocks) are what it's for.
     #[test]
@@ -791,13 +884,23 @@ mod tests {
     fn fecsim_repair_fec() {
         let on = Arm { repair_ok: false, ..Arm::default() };
         let off = Arm { switches: Switches { repair_fec: false, ..on.switches }, ..on };
-        let mut cases: Vec<(Load, Path)> = PATHS.iter().map(|&p| (Load::Game, p)).collect();
+        let mut cases: Vec<(Load, Path)> = PATHS.iter().map(|&p| moving(p)).collect();
         cases.extend(PATHS.iter().map(|&p| (Load::Office, p)));
         cases.extend([(Load::Glances, Path::WIFI_BURSTY), (Load::Glances, Path::WIFI_FADES)]);
         let runs = ab("repairfec", off, on, &cases);
-        for (load, path, a, b) in &runs {
+        let relay_office = |load: Load, path: Path| load == Load::Office && path.name == Path::SLOW.name;
+        for (load, path, a, b) in runs.iter().filter(|r| !relay_office(r.0, r.1)) {
             no_worse(*load, *path, a, b);
         }
+        // On the relay parity is time on the link too, and with a reference
+        // to repair from (`ltrkeep`) its losses are repaired now, not
+        // answered with keyframes: a repair half again as big crosses that
+        // much later. Over two hours (ten frames are lost there in half an
+        // hour: too few to tell), one of 38 came through a scroll 21 frames
+        // later for it; frozen 1% longer.
+        let (_, _, a, b) = &ab_for("repairfec, the relay", off, on, &[(Load::Office, Path::SLOW)], 4 * SECS)[0];
+        assert!(b.unshown() <= a.unshown() + a.unshown() / 10, "unshown {} → {}", a.unshown(), b.unshown());
+        assert!(b.freeze_ms() <= a.freeze_ms() * 1.05, "frozen {:.0} → {:.0} ms", a.freeze_ms(), b.freeze_ms());
         for load in [Load::Game, Load::Office] {
             let (_, _, a, b) = runs.iter().find(|r| r.0 == load && r.1.name == Path::WIFI_BURSTY.name).unwrap();
             assert!(b.freeze_ms() < a.freeze_ms() * 0.95, "{load:?}, bursty: frozen {:.0} → {:.0} ms", a.freeze_ms(), b.freeze_ms());
@@ -811,7 +914,7 @@ mod tests {
     fn fecsim_repair_ok() {
         let on = Arm::default();
         let off = Arm { repair_ok: false, ..on };
-        let mut cases: Vec<(Load, Path)> = PATHS.iter().map(|&p| (Load::Game, p)).collect();
+        let mut cases: Vec<(Load, Path)> = PATHS.iter().map(|&p| moving(p)).collect();
         cases.extend(PATHS.iter().map(|&p| (Load::Office, p)));
         cases.extend([(Load::Glances, Path::WIFI_BURSTY), (Load::Glances, Path::WIFI_FADES)]);
         let runs = ab("repairok", off, on, &cases);
@@ -833,11 +936,54 @@ mod tests {
         let off = Switches { exact_ack: false, tail_repair: false, key_queue_once: false, ..on };
         let mut cases: Vec<(Load, Path)> = PATHS.iter().map(|&p| (Load::Office, p)).collect();
         cases.extend([(Load::Glances, Path::WIFI_BURSTY), (Load::Glances, Path::WIFI_FADES)]);
-        cases.extend([(Load::Game, Path::CLEAN_LAN), (Load::Game, Path::WIFI_BURSTY), (Load::Game, Path::SLOW)]);
+        cases.extend([(Load::Game, Path::CLEAN_LAN), (Load::Game, Path::WIFI_BURSTY), moving(Path::SLOW)]);
         let runs = ab("exactack", off, on, &cases);
         for (load, path, a, b) in &runs {
             no_worse(*load, *path, a, b);
         }
+    }
+
+    /// A laptop on its Wi-Fi over Tailscale: what `noisypath` does to a
+    /// moving picture there, what `ltrkeep` with `onerepair` does, and all
+    /// three.
+    #[test]
+    fn fecsim_wan_wifi() {
+        let plain = Switches { noisy_path: false, one_repair: false, brink: false, ..Switches::default() };
+        let arms = [
+            ("neither", Arm { switches: plain, keep_acked: false, ..Arm::default() }),
+            ("repairs", Arm { switches: Switches { one_repair: true, ..plain }, ..Arm::default() }),
+            ("noisypath", Arm { switches: Switches { one_repair: false, ..Switches::default() }, keep_acked: false, ..Arm::default() }),
+            ("all", Arm::default()),
+        ];
+        println!("== a moving picture on {} ({SEEDS} x {SECS} s) ==", Path::WAN_WIFI.name);
+        Tally::header();
+        let runs: Vec<Tally> = arms.iter().map(|&(name, arm)| {
+            let t = run(arm, Load::Stream, Path::WAN_WIFI, SECS, SEEDS);
+            t.row(name);
+            t
+        }).collect();
+        let median = |t: &Tally| pct(&t.targets, 50);
+        let fps = |t: &Tally| t.shown as f64 / (SECS * SEEDS) as f64;
+        for ((name, _), t) in arms.iter().zip(&runs) {
+            println!(
+                "  {name:<10} median target {:>5.0} kbps, {:>4.1} fps shown, keyframes after a loss: {} with no reference, {} as a third repair; frozen {:.1}% of the time",
+                median(t) / 1000.0,
+                fps(t),
+                t.keys_no_reference,
+                t.keys_repairs,
+                t.freeze_ms() / (SECS * SEEDS * 10) as f64,
+            );
+        }
+        let (neither, keep, noisy, both) = (&runs[0], &runs[1], &runs[2], &runs[3]);
+        // The rate: off the floor.
+        assert!(median(neither) < 1_500_000.0 && median(both) > 3.0 * median(neither), "{} → {}", median(neither), median(both));
+        assert!(fps(both) > fps(neither) * 1.5, "{} → {}", fps(neither), fps(both));
+        // The keyframes a frozen client's lost reference brought: gone.
+        assert_eq!((keep.keys_no_reference, both.keys_no_reference), (0, 0));
+        assert!(keep.keyframes <= neither.keyframes && both.keyframes <= noisy.keyframes, "{} → {}, {} → {}", neither.keyframes, keep.keyframes, noisy.keyframes, both.keyframes);
+        // (More frames a second meet more of the path's fades: frozen no
+        // longer for the rate it's at.)
+        assert!(keep.freeze_ms() <= neither.freeze_ms() && both.freeze_ms() <= noisy.freeze_ms(), "{} → {}, {} → {}", neither.freeze_ms(), keep.freeze_ms(), noisy.freeze_ms(), both.freeze_ms());
     }
 
     /// The baseline: what every path and load costs today.

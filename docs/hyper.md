@@ -251,7 +251,14 @@ from 570 (NVENC API 13.0) it keeps long-term reference frames like HEVC, so a
 loss is repaired from an older frame; with an older driver every loss costs a
 keyframe (better on a clean link, worse on a lossy one). Only the Android
 app asks for it, and only when switched on (`debug.rdpio.av1`, see
-[android.md](android.md)); a host without AV1 skips the name.
+[android.md](android.md)); a host without AV1 skips the name. At the rates
+a path off the host's network carries it's worth the most: measured on an
+RTX 4080 SUPER at 2560x1600 (`av1_against_hevc`: a page scrolling under a
+window of noisy video), 2 / 4 / 6 / 10 Mbit/s: +2.3 / +3.8 / +2.4 / +1.9 dB
+of luma over HEVC, AV1 at 4 Mbit/s as sharp as HEVC at 6, encoding no
+slower. The Windows client names it only when forced (`--hyper-codec av1`,
+not in the launcher), needs Windows' AV1 decoder (the AV1 Video Extension)
+and a GPU that decodes it, and hasn't been run that way end to end.
 
 **Resolution, matched to the laptop:** with the **rdpio Display** driver on
 the host (`drivers/rdpio-display`, installed with the service when it ships
@@ -532,8 +539,52 @@ The picture on a bad path (host; each a switch, on unless said):
   the laptop's uplink, padding 17% → 9% of the video, the rate within 2%,
   p95 the same.
 
+- **A noisy path isn't a slow one** (`noisypath`): off the host's own
+  network nothing measures the link, so every lost frame and every delay
+  bump counted as the stream filling it, each a cut and 600 ms without
+  growth. A laptop on Wi-Fi over Tailscale's direct route (67 ms there and
+  back at best; echoes every 20 ms: 0.4% lost, over 30 ms late 0.8 times a
+  second) sat at the 0.5 Mbit/s floor and 20 fps — 0.9 cuts a second in the
+  host's log, as many at 0.3 Mbit/s as at 4, so not the stream's doing. With
+  it, there:
+  - a lost frame cuts only with a queue that has stayed, or once over a tenth
+    are lost;
+  - a queue cuts once it has stayed two feedback windows with each one's
+    fastest frame late too (what a path held back comes in a bunch, its last
+    frame prompt), once per 600 ms unless it has grown by half, and down to
+    what the link delivers if that's less than three quarters;
+  - the delivery gap holds what arrived against what was sent up to 300 ms
+    earlier: a scroll's first frames are sent before they're reported, which
+    read as a link carrying a third and cut an office stream to the floor at
+    every scroll, on a clean path too;
+  - a queue that stays put for 2 s through two cuts is the path grown longer
+    (Tailscale's route changed), and becomes the baseline then, not 30 s on;
+  - while under a third of what was sent arrives (150 ms), few frames go
+    (drain mode), and a link that turns out to carry only a trickle is cut to
+    that: a relay's drop from 6 Mbit/s to 0.8 has pictures back within 250 ms
+    after 2.8 s (6.9 s before these rules; see `stallstays` below);
+  - an idle stream recovers as far as the path has carried in the last two
+    minutes, not to the resting rate.
+
+  Simulated on that path, 10 Mbit/s assumed (`cargo test -p rdp-hyper
+  a_noisy_path -- --nocapture`): a game 0.6 → 6.6 Mbit/s and 20 → 58 fps,
+  pictures 121 → 154 ms late at p95 (the queue of a stream that uses its
+  link); an office screen scrolled a second in five 0.5 → 8.5 Mbit/s and 10 →
+  53 fps (50-59 from one run of the path's trouble to the next), 107 → 121
+  ms; the same office screen on a clean path 0.9 → 9.6 Mbit/s. Packet by
+  packet (`fecsim_wan_wifi`): 1.3 → 6.0 Mbit/s, 20 → 49 frames a second
+  shown, and frozen 3.2% → 5.0% of the time (more than twice the frames meet
+  the same fades). Where the old rules were right by accident
+  it costs: on a 1 Mbit/s relay a scroll's first second is 163 ms late at
+  p95, not 130.
+
 The host's perf line names why the rate came down in each 5 s (`cuts=`:
-`probe`, `gap`, `standing`, `drain`, `loss`, `queue`, `soft`).
+`probe`, `gap`, `standing`, `drain`, `loss`, `queue`, `soft`), and with
+`noisypath` what it didn't come down for (`spared=`: `loss`, `queue`,
+`gap`), the moments next to nothing arrived (`stalls`), the longer paths
+taken for the baseline (`rebased`) and the most the path carried lately
+(`brink_kbps`, what `brink` climbs gently up to; 0 when nothing has been
+carried for 2 s yet).
 - **Clean-path parity** (`fecfloor`): after 10 s without loss, big non-key
   frames carry 2% parity instead of 5% (at least one parity packet a block
   still; keyframes keep theirs).
@@ -558,6 +609,64 @@ The host's perf line names why the rate came down in each 5 s (`cuts=`:
   300 KB keyframe every second or so (`rdp_hyper::ltr`). Simulated, a game
   losing 1% in runs of 8: keyframes 386 → 67 in 32 min, bytes a frame -1.1%,
   frozen 55.1 → 52.3 s.
+- **The reference a frozen client has** (`ltrkeep`): the slot holding the
+  newest kept frame the client has confirmed is never the one refilled (the
+  other is, once what's there has had 500 ms to be confirmed). By turns, a
+  slot was refilled half a second after it was filled whatever the client had
+  said — and a client frozen by a loss confirms nothing newer. Once its first
+  repair or two didn't arrive (lost too, or slow: at 0.5 Mbit/s a repair
+  takes longer to cross than the client waits to ask again) the host had
+  nothing left it knew the client held, and answered with a keyframe: the
+  biggest frame there is, most of a second of the link at that rate, on a
+  path that had just lost a small one. The laptop over Tailscale got 77 in
+  half an hour (and asked for 24 more). Simulated packet by packet on that
+  path (`fecsim_wan_wifi`): keyframes after a loss 47 → 1 in 32 min at the
+  floor, 75 → 2 at the rate `noisypath` reaches. The host's log line for
+  one now says which it was (`why="no reference the client has"` or `"a
+  third repair within a second"`).
+- **One repair on its way** (`onerepair`): a repair still crossing absorbs
+  the client's next requests for one, as a keyframe does (`onekey`), from a
+  client that says which frame it has — for as long as the repair takes at
+  the current rate (the link's, where it's measured) plus the queue on the
+  path, 3 s at most, or until the client has it or has given up on it. A
+  frozen client asks again every 100 ms or two round trips; behind a queue
+  (a relay gone slow, a rate far over the link's) each request was another
+  repair queued, and the third in a second a keyframe behind those, into a
+  queue already dropping what it can't hold. Where a repair crosses in
+  milliseconds nothing changes. `repairs_collapsed` in the perf line.
+- **The last tenth, gently** (`brink`): off the host's network a link the
+  stream can fill shows what it carries only by queueing. The rate climbed
+  back into it at 2% a feedback window (half as much again every second),
+  went a tenth over before the queue showed, was cut and climbed again:
+  every 2 s a quarter second of pictures 50 ms late — in a game, a hitch
+  each time. From nine tenths of the most the path carried over half a
+  second lately (the last 20 s, 2 s back) to a tenth past it, a stream using
+  its budget climbs 0.5% a window, and a gentle cut there holds the rate 3
+  s, not 0.6. Under that it comes back as fast as ever; past it the path
+  carries more than it did, and it's 2% again. Simulated, a game on a clean
+  link (`cargo test -p rdp-hyper a_full_link -- --nocapture`), 5 / 10 / 50
+  Mbit/s: the slowest tenth of pictures 120 → 85, 102 → 68 and 102 → 68 ms
+  late, the median the same or a millisecond less, the rate within 5%
+  either way; at 2 Mbit/s 143 → 124 ms, the median 84 → 89 (13% more rate:
+  each frame takes longer to cross). On the noisy path the rate is 3-12%
+  higher and pictures as prompt. Coming back faster than 2% after a cut was
+  tried too: 4-7% more rate there for 2-4 ms more on the slowest tenth and
+  a tenth more cuts — left out.
+- **A stall that stays** (`stallstays`): the stall rule above measured what
+  arrived against what's sent *now* — and frames are held back for a stall,
+  so the next window read as a path keeping up. A link gone from 6 Mbit/s to
+  0.8 (Tailscale's direct route to its relay) had the stall over in 100 ms,
+  the full rate back on it for 200 more, and the cut left to the delivery
+  gap's half second; and it was looked at for a cut once, 300 ms in, when
+  the only frame through was the one already on the link as it slowed — its
+  first packet prompt, which is what a frame is timed by. Now a stall stays
+  for as long as under a third of what was being sent *as it began* arrives
+  and no frame after the first through is prompt, and it's looked at until
+  it's cut for. Simulated over ten such drops (`a_link_gone_to_a_fraction`):
+  pictures within 250 ms again after 4.8 → 2.9 s, their mean lag in the 10 s
+  after 769 → 253 ms. (`brink` is why it matters more: a rate that uses the
+  link has more on its way when the link goes.) A link that only fades to a
+  tenth or a fifth for 0.2-1.5 s is cut no more often for it.
 - **Slow pacing** (`slowpace=1`, off by default): on a slow or queued link
   frames are paced at 1.2x the target instead of 2.5x, so they wait on the
   host rather than in front of the audio in the relay. Simulated: audio p95
@@ -577,6 +686,7 @@ of two frames' worth), `presetfollow=1`, `introfresh=1` (the last two off
 by default; see Latency notes), `standingq`, `drain`, `onekey`, `keyprobe`,
 `gapcut`, `probetrain`, `warmstart` (read as a stream starts), `fpsfollow`, `officefps`,
 `growcap`, `softslow`, `fecfloor`, `interleave`, `probeidle`, `repairfec`, `repairok`,
+`noisypath`, `onerepair`, `brink`, `stallstays`, `ltrkeep` (the last read as a stream starts and as its encoder is rebuilt),
 `gamesharpen` (game mode re-encodes a still screen sharper too, as office
 mode does, under 0.05 bits a pixel a frame: 1440p60 under ~11 Mbps),
 `pausehold` (a minimized client's stream holds its rate instead of drifting
