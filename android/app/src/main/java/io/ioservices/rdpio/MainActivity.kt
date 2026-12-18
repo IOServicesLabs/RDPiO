@@ -15,7 +15,9 @@ import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
 import android.graphics.drawable.StateListDrawable
+import android.net.Uri
 import android.os.Bundle
+import android.provider.Settings
 import android.text.InputType
 import android.text.method.PasswordTransformationMethod
 import android.view.Gravity
@@ -51,6 +53,8 @@ class MainActivity : Activity() {
     private lateinit var message: TextView
     private lateinit var saved: LinearLayout
     private lateinit var resume: Button
+    private lateinit var updateBanner: LinearLayout
+    private lateinit var versionText: TextView
     private lateinit var cloud: LinearLayout
     private lateinit var formTitle: TextView
     /** The form's seldom-changed settings (port, frame rate, sizes, codec), folded away. */
@@ -77,6 +81,18 @@ class MainActivity : Activity() {
     private var scaleChoices = listOf(0)
     private var codecChoices = listOf("auto")
     private var busy = false
+
+    /** In-app GitHub APK updater state. */
+    private var appVersion = ""
+    private var availableUpdate: Updater.Release? = null
+    private var updateDismissed = false
+    private var updateInstalling = false
+    private var updateProgress = -1
+    private var updateStatus = ""
+    private var updateError = ""
+    private var updateStatusView: TextView? = null
+    private var updateProgressView: ProgressBar? = null
+    private var pendingInstallAfterPermission = false
 
     private val ink get() = getColor(R.color.ink)
     private val panel get() = getColor(R.color.panel)
@@ -107,7 +123,9 @@ class MainActivity : Activity() {
         scaleChoices = listOf(0, 100, 125, 150, 175, 200, 225, 250)
         val hw = Native.codecs().split(',').filter { it.isNotBlank() }
         codecChoices = listOf("auto") + hw
-        val version = packageManager.getPackageInfo(packageName, 0).versionName
+        val version = packageManager.getPackageInfo(packageName, 0).versionName ?: ""
+        appVersion = version
+        Updater.cleanup(this)
 
         val column = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -135,11 +153,17 @@ class MainActivity : Activity() {
                 setTextColor(textColor)
                 setPadding(dp(12), 0, 0, 0)
             }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-            addView(TextView(context).apply {
+            versionText = TextView(context).apply {
                 text = version
                 textSize = 13f
                 setTextColor(muted)
-            })
+                background = pressed()
+                setPadding(dp(8), dp(6), dp(8), dp(6))
+                isClickable = true
+                isFocusable = true
+                setOnClickListener { checkForUpdates(manual = true) }
+            }
+            addView(versionText)
         })
         content.addView(LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -148,6 +172,9 @@ class MainActivity : Activity() {
             addView(chip("$maxHz Hz"))
             addView(chip(hw.joinToString(" · ").uppercase().ifEmpty { "no hardware decoder" }))
         })
+
+        updateBanner = card().apply { visibility = View.GONE }
+        content.addView(updateBanner)
 
         resume = Button(this).apply {
             isAllCaps = false
@@ -274,6 +301,8 @@ class MainActivity : Activity() {
         CloudStore.imported(this).forEach { Native.w365Import(it) }
         // (The kept refresh token is unsealed on the sign-in thread.)
         if (CloudStore.hasRefresh(this)) signIn(null, true) else showCloud()
+        // Silently check GitHub Releases for a newer Android APK on launch.
+        checkForUpdates(manual = false)
     }
 
     /** The cards' width: 560 dp, or the window's less a margin when narrower. */
@@ -302,6 +331,180 @@ class MainActivity : Activity() {
         intent?.getStringExtra("ended")?.let { why ->
             intent.removeExtra("ended")
             if (!why.startsWith("closed")) showMessage("Stream ended: $why")
+        }
+        // If we just came back from "Allow from this source", resume the update automatically.
+        if (pendingInstallAfterPermission) {
+            pendingInstallAfterPermission = false
+            val rel = availableUpdate
+            if (rel != null && packageManager.canRequestPackageInstalls()) {
+                startUpdateInstall(rel)
+            }
+        }
+    }
+
+    private fun checkForUpdates(manual: Boolean) {
+        if (updateInstalling) return
+        if (manual) {
+            updateDismissed = false
+            updateError = ""
+            versionText.text = "Checking…"
+        }
+        val ver = appVersion
+        thread(name = "apk-update-check") {
+            val result = runCatching { Updater.check(ver) }
+            runOnUiThread {
+                if (isDestroyed) return@runOnUiThread
+                versionText.text = appVersion
+                result.onSuccess { rel ->
+                    availableUpdate = rel
+                    if (rel != null) {
+                        updateDismissed = false
+                        updateError = ""
+                        showUpdateBanner()
+                    } else if (manual) {
+                        versionText.text = "Up to date ($appVersion)"
+                        versionText.postDelayed({ if (!isDestroyed) versionText.text = appVersion }, 2500)
+                    }
+                }.onFailure { err ->
+                    if (manual) {
+                        updateError = err.message ?: "Couldn't check for updates"
+                        showUpdateBanner()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun startUpdateInstall(rel: Updater.Release) {
+        if (updateInstalling) return
+        if (!packageManager.canRequestPackageInstalls()) {
+            pendingInstallAfterPermission = true
+            updateStatus = "Allow \"Install unknown apps\" for rdpio, then return here."
+            updateError = ""
+            showUpdateBanner()
+            val intent = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName"))
+            runCatching { startActivity(intent) }.onFailure {
+                pendingInstallAfterPermission = false
+                updateError = "Open Android Settings → Apps → rdpio → Install unknown apps."
+                showUpdateBanner()
+            }
+            return
+        }
+        updateInstalling = true
+        updateProgress = 0
+        updateError = ""
+        updateStatus = "Downloading rdpio ${rel.version}… 0%"
+        showUpdateBanner()
+        val ver = appVersion
+        thread(name = "apk-update-install") {
+            Updater.downloadAndInstall(
+                context = this,
+                currentVersion = ver,
+                release = rel,
+                onProgress = { pct ->
+                    runOnUiThread {
+                        if (!isDestroyed && updateInstalling) {
+                            updateProgress = pct
+                            updateStatus = "Downloading rdpio ${rel.version}… $pct%"
+                            updateStatusView?.text = updateStatus
+                            updateProgressView?.let { pb ->
+                                pb.isIndeterminate = false
+                                pb.progress = pct
+                            }
+                        }
+                    }
+                },
+                onStatus = { status ->
+                    runOnUiThread {
+                        if (!isDestroyed && updateInstalling) {
+                            updateProgress = -1
+                            updateStatus = status
+                            updateStatusView?.text = status
+                            updateProgressView?.isIndeterminate = true
+                        }
+                    }
+                },
+                onResult = { res ->
+                    runOnUiThread {
+                        if (isDestroyed) return@runOnUiThread
+                        updateInstalling = false
+                        updateProgress = -1
+                        updateStatus = ""
+                        res.onFailure { err ->
+                            if (err !is Updater.CancelledException) {
+                                updateError = err.message ?: "Update failed"
+                            }
+                        }
+                        showUpdateBanner()
+                    }
+                },
+            )
+        }
+    }
+
+    private fun showUpdateBanner() {
+        val rel = availableUpdate
+        updateStatusView = null
+        updateProgressView = null
+        if ((rel == null && updateError.isEmpty()) || updateDismissed) {
+            updateBanner.visibility = View.GONE
+            return
+        }
+        updateBanner.removeAllViews()
+        updateBanner.visibility = View.VISIBLE
+        if (rel != null) {
+            updateBanner.addView(title("Update available · ${rel.version}"))
+            val sub = when {
+                updateError.isNotEmpty() -> updateError
+                updateStatus.isNotEmpty() -> updateStatus
+                else -> "A newer rdpio Android build is ready on GitHub."
+            }
+            val tv = TextView(this).apply {
+                text = sub
+                textSize = 13f
+                setTextColor(if (updateError.isNotEmpty()) danger else muted)
+                setPadding(0, dp(2), 0, dp(10))
+            }
+            updateStatusView = tv
+            updateBanner.addView(tv)
+            if (updateInstalling) {
+                val pb = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+                    max = 100
+                    isIndeterminate = updateProgress < 0
+                    if (updateProgress >= 0) progress = updateProgress
+                    progressTintList = ColorStateList.valueOf(accent)
+                    indeterminateTintList = ColorStateList.valueOf(accent)
+                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(6))
+                }
+                updateProgressView = pb
+                updateBanner.addView(pb)
+            } else {
+                updateBanner.addView(LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    addView(Button(context).apply {
+                        text = "Update now"
+                        isAllCaps = false
+                        textSize = 14f
+                        typeface = MEDIUM
+                        setTextColor(ink)
+                        background = pressable(accent, 10)
+                        stateListAnimator = null
+                        setPadding(dp(18), dp(8), dp(18), dp(8))
+                        setOnClickListener { startUpdateInstall(rel) }
+                    }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(44)).apply { marginEnd = dp(16) })
+                    addView(link("Later") {
+                        updateDismissed = true
+                        showUpdateBanner()
+                    })
+                })
+            }
+        } else {
+            updateBanner.addView(TextView(this).apply {
+                text = updateError
+                textSize = 13f
+                setTextColor(danger)
+            })
         }
     }
 
