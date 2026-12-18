@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use rdp_hyper::audio::{AudioPacket, Decode, Sequencer, FRAME_SAMPLES, LONGEST_FRAME_MS, MAX_FRAME_SAMPLES};
+use rdp_hyper::audio::{AudioPacket, AudioPacketRef, Decode, DecodeRef, Sequencer, FRAME_SAMPLES, LONGEST_FRAME_MS, MAX_FRAME_SAMPLES};
 
 use crate::wasapi::{self, Capture, DefaultSwitch, Flow, Player};
 
@@ -181,7 +181,9 @@ fn send_loop(
     let mut tuned = Instant::now();
     let mut pcm = Vec::with_capacity(FRAME_SAMPLES * 2 * channels * 4);
     let mut out = vec![0u8; 1500];
-    let mut prev: Option<Vec<u8>> = None;
+    let mut prev = Vec::with_capacity(512);
+    let mut has_prev = false;
+    let mut pkt_buf = Vec::with_capacity(1500);
     let mut seq = 0u32;
     // Silent frames in a row: past the tail, nothing is sent (the receiver
     // takes the pause for silence and lets its output close).
@@ -288,20 +290,21 @@ fn send_loop(
             if silent_run > SILENT_TAIL || n <= 2 {
                 // (Sequence numbers carry on from the last one sent: a pause,
                 // not a loss, to the receiver.)
-                prev = None;
+                has_prev = false;
                 continue;
             }
             SENT.fetch_add(1, Ordering::Relaxed);
-            let frame = out[..n].to_vec();
             seq = seq.wrapping_add(1);
-            let mut frames = Vec::with_capacity(2);
-            if let Some(p) = prev.take().filter(|_| shape.redundant()) {
-                frames.push(p);
+            let cur = &out[..n];
+            if has_prev && shape.redundant() {
+                AudioPacket::write_into(seq, channels as u8, clock(), &[prev.as_slice(), cur], &mut pkt_buf);
+            } else {
+                AudioPacket::write_into(seq, channels as u8, clock(), &[cur], &mut pkt_buf);
             }
-            frames.push(frame.clone());
-            prev = Some(frame);
-            let packet = AudioPacket { seq, channels: channels as u8, capture_us: clock(), frames };
-            send(&packet.to_bytes());
+            prev.clear();
+            prev.extend_from_slice(cur);
+            has_prev = true;
+            send(&pkt_buf);
             shape.sent.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -419,6 +422,7 @@ impl Drop for AudioSink {
 pub(crate) struct JitterTarget {
     base: Instant,
     seen: std::collections::VecDeque<(Instant, i64)>,
+    late_scratch: Vec<i64>,
     floor: Option<(Instant, u32)>,
     next_update: Instant,
     started: Instant,
@@ -448,7 +452,7 @@ impl JitterTarget {
     const DRY_HOLD: Duration = Duration::from_secs(30);
 
     pub(crate) fn new(now: Instant) -> Self {
-        Self { base: now, seen: Default::default(), floor: None, next_update: now, started: now, ms: 30 }
+        Self { base: now, seen: Default::default(), late_scratch: Vec::new(), floor: None, next_update: now, started: now, ms: 30 }
     }
 
     /// A packet captured at `capture_us` (host clock) arrived `now`. Returns
@@ -465,9 +469,10 @@ impl JitterTarget {
         }
         self.next_update = now + Duration::from_millis(500);
         let min = self.seen.iter().map(|s| s.1).min()?;
-        let mut late: Vec<i64> = self.seen.iter().map(|s| s.1 - min).collect();
-        late.sort_unstable();
-        let p99 = late[(late.len() - 1) * 99 / 100];
+        self.late_scratch.clear();
+        self.late_scratch.extend(self.seen.iter().map(|s| s.1 - min));
+        let idx = (self.late_scratch.len() - 1) * 99 / 100;
+        let p99 = *self.late_scratch.select_nth_unstable(idx).1;
         let mut ms = ((p99 as u64).div_ceil(1000) as u32 + Self::MARGIN_MS).clamp(Self::MIN_MS, Self::MAX_MS);
         match self.floor {
             Some((until, floor)) if now < until => ms = ms.max(floor),
@@ -508,6 +513,10 @@ pub struct AudioReceiver {
     /// No (re)opening the output before this: 5 s after a failure, 1 s after
     /// a start (a device that dies at once isn't reopened on every packet).
     retry_at: Option<Instant>,
+    /// Cached `opusfec` / `catchup` switches (refreshed once per second, not per packet).
+    ab_checked: Option<Instant>,
+    ab_opusfec: bool,
+    ab_catchup: bool,
 }
 
 /// No sound from the host this long: the output closes (an open one keeps
@@ -539,11 +548,14 @@ impl AudioReceiver {
             frame_samples: FRAME_SAMPLES,
             lost: Arc::new(AtomicU32::new(0)),
             retry_at: None,
+            ab_checked: None,
+            ab_opusfec: true,
+            ab_catchup: true,
         }
     }
 
     pub fn on_packet(&mut self, body: &[u8]) {
-        let Some(p) = AudioPacket::parse(body) else { return };
+        let Some(p) = AudioPacketRef::parse(body) else { return };
         let ch = p.channels.clamp(1, 2);
         if self.decoder.as_ref().is_none_or(|(c, _)| *c != ch) {
             let channels = if ch == 1 { opus::Channels::Mono } else { opus::Channels::Stereo };
@@ -607,15 +619,22 @@ impl AudioReceiver {
             tracing::debug!(ms, "audio jitter buffer");
             player.set_target_ms(ms);
         }
-        self.seq.set_fec(crate::host_ab::ab("opusfec", true));
-        player.set_catchup(crate::host_ab::ab("catchup", true));
-        let missing = self.seq.lost_packets;
-        for d in self.seq.push(&p) {
-            if let Some(n) = decode(dec, d, &mut self.pcm, self.frame_samples, ch as usize) {
-                self.frame_samples = n;
-                player.push(&self.pcm[..n * ch as usize]);
-            }
+        if self.ab_checked.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(1)) {
+            self.ab_checked = Some(now);
+            self.ab_opusfec = crate::host_ab::ab("opusfec", true);
+            self.ab_catchup = crate::host_ab::ab("catchup", true);
         }
+        self.seq.set_fec(self.ab_opusfec);
+        player.set_catchup(self.ab_catchup);
+        let missing = self.seq.lost_packets;
+        let pcm = &mut self.pcm;
+        let frame_samples = &mut self.frame_samples;
+        self.seq.push_ref(&p, |d| {
+            if let Some(n) = decode_ref(dec, d, pcm, *frame_samples, ch as usize) {
+                *frame_samples = n;
+                player.push(&pcm[..n * ch as usize]);
+            }
+        });
         // Packets that never came, before any copy or FEC repaired them: the
         // sender's measure of the path (its copies and FEC follow it).
         self.lost.fetch_add(self.seq.lost_packets.wrapping_sub(missing), Ordering::Relaxed);
@@ -626,6 +645,19 @@ impl AudioReceiver {
 /// `pcm`; returns the samples per channel, `None` for nothing to play. A frame
 /// decodes to however long it is; concealment and FEC recovery stand in for a
 /// lost frame as long as the last one (`frame_samples`).
+pub(crate) fn decode_ref(dec: &mut opus::Decoder, d: DecodeRef<'_>, pcm: &mut [f32], frame_samples: usize, ch: usize) -> Option<usize> {
+    let r = match d {
+        DecodeRef::Frame(f) => dec.decode_float(f, pcm, false),
+        DecodeRef::Conceal => dec.decode_float(&[], &mut pcm[..frame_samples * ch], false),
+        DecodeRef::Fec(f) => dec.decode_float(f, &mut pcm[..frame_samples * ch], true),
+        DecodeRef::Restart => {
+            let _ = dec.reset_state();
+            return None;
+        }
+    };
+    r.ok()
+}
+
 pub(crate) fn decode(dec: &mut opus::Decoder, d: Decode, pcm: &mut [f32], frame_samples: usize, ch: usize) -> Option<usize> {
     let r = match d {
         Decode::Frame(f) => dec.decode_float(&f, pcm, false),

@@ -33,8 +33,16 @@ impl BufferPool {
         }
     }
 
-    /// Acquire a buffer with length at least `len`. Capacity may be larger.
+    /// Acquire a zero-filled buffer with length `len`. Capacity may be larger.
     pub fn acquire(&mut self, len: usize) -> Vec<u8> {
+        let mut buf = self.acquire_reused(len);
+        buf.fill(0);
+        buf
+    }
+
+    /// Acquire a buffer of length `len` whose contents will be completely
+    /// overwritten by the caller (skips the 16 KiB zero-fill on reuse).
+    pub fn acquire_reused(&mut self, len: usize) -> Vec<u8> {
         let idx = bucket_index(len);
         if idx < self.buckets.len() {
             // Take only the matching buffer; the rest of the bucket must stay
@@ -43,23 +51,26 @@ impl BufferPool {
             let bucket = &mut self.buckets[idx];
             if let Some(pos) = bucket.iter().position(|c| c.capacity() >= len) {
                 let mut candidate = bucket.swap_remove(pos);
-                candidate.clear();
-                candidate.resize(len, 0);
+                if candidate.len() < len {
+                    candidate.resize(len, 0);
+                } else {
+                    candidate.truncate(len);
+                }
                 return candidate;
             }
         }
         vec![0u8; len]
     }
 
-    /// Return a buffer to the pool. The buffer is cleared and capacity is
-    /// retained for reuse. Buffers whose capacity is tiny or whose bucket is
-    /// over the retention limit are dropped.
-    pub fn release(&mut self, mut buf: Vec<u8>) {
+    /// Return a buffer to the pool, keeping its initialized bytes so
+    /// [`Self::acquire_reused`] can hand it out without zero-filling. Buffers
+    /// whose capacity is tiny or whose bucket is over the retention limit are
+    /// dropped.
+    pub fn release(&mut self, buf: Vec<u8>) {
         let len = buf.capacity();
         if len < 64 {
             return; // not worth the bookkeeping
         }
-        buf.clear();
         let idx = bucket_index(len);
         if self.buckets.len() <= idx {
             self.buckets.resize_with(idx + 1, Vec::new);

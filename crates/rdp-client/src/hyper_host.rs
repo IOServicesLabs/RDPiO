@@ -127,6 +127,7 @@ fn come_back(end: StreamEnd, error: Box<dyn std::error::Error>) -> Result<Stream
 static TAKEOVER_PRESSED: AtomicBool = AtomicBool::new(false);
 /// The takeover watch thread's pump sees this and exits (the hook with it).
 static TAKEOVER_WATCH_STOP: AtomicBool = AtomicBool::new(false);
+static TAKEOVER_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 
 /// While a stream runs, a low-level keyboard hook watches the host's own
 /// keyboard: **Ctrl+Alt+F12 pressed physically takes the PC back** — the
@@ -143,6 +144,7 @@ impl TakeoverWatch {
     fn start() -> Self {
         TAKEOVER_PRESSED.store(false, Ordering::SeqCst);
         TAKEOVER_WATCH_STOP.store(false, Ordering::SeqCst);
+        TAKEOVER_THREAD_ID.store(0, Ordering::SeqCst);
         Self { thread: Some(std::thread::spawn(takeover_watch_thread)) }
     }
 
@@ -154,21 +156,40 @@ impl TakeoverWatch {
 
 impl Drop for TakeoverWatch {
     fn drop(&mut self) {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
         TAKEOVER_WATCH_STOP.store(true, Ordering::SeqCst);
+        // Wake the blocking GetMessageW loop immediately via WM_QUIT.
+        for _ in 0..50 {
+            let tid = TAKEOVER_THREAD_ID.load(Ordering::SeqCst);
+            if tid != 0 {
+                let posted = unsafe { PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0)) };
+                if posted.is_ok() {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+        TAKEOVER_THREAD_ID.store(0, Ordering::SeqCst);
     }
 }
 
-/// The hook's callbacks fire on the thread that installed it: this one pumps
-/// messages until the stream ends, then the hook comes out (it must not
-/// linger — it swallows the combo even with no stream running).
+/// The hook's callbacks fire on the thread that installed it: this one blocks
+/// in `GetMessageW` (0 wakeups/s, 0 ms keyboard-hook latency) until `Drop`
+/// posts `WM_QUIT`, then unhooks cleanly.
 fn takeover_watch_thread() {
     use windows::Win32::Foundation::HINSTANCE;
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::WindowsAndMessaging::*;
     unsafe {
+        // Force creation of this thread's message queue before publishing its tid
+        // so PostThreadMessageW(WM_QUIT) from Drop never races queue creation.
+        let mut msg = MSG::default();
+        let _ = PeekMessageW(&mut msg, None, WM_USER, WM_USER, PM_NOREMOVE);
         let hmod = GetModuleHandleW(None).unwrap_or_default();
         let hook = match SetWindowsHookExW(WH_KEYBOARD_LL, Some(takeover_hook), Some(HINSTANCE(hmod.0)), 0) {
             Ok(h) => Some(h),
@@ -177,13 +198,15 @@ fn takeover_watch_thread() {
                 None
             }
         };
-        while !TAKEOVER_WATCH_STOP.load(Ordering::SeqCst) {
-            let mut msg = MSG::default();
-            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+        TAKEOVER_THREAD_ID.store(GetCurrentThreadId(), Ordering::SeqCst);
+        if !TAKEOVER_WATCH_STOP.load(Ordering::SeqCst) {
+            while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                if TAKEOVER_WATCH_STOP.load(Ordering::SeqCst) {
+                    break;
+                }
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
-            std::thread::sleep(Duration::from_millis(20));
         }
         if let Some(h) = hook {
             let _ = UnhookWindowsHookEx(h);
@@ -196,7 +219,7 @@ unsafe extern "system" fn takeover_hook(
     wparam: windows::Win32::Foundation::WPARAM,
     lparam: windows::Win32::Foundation::LPARAM,
 ) -> windows::Win32::Foundation::LRESULT {
-    use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+    use windows::Win32::Foundation::LRESULT;
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_MENU};
     use windows::Win32::UI::WindowsAndMessaging::*;
     if code == HC_ACTION as i32 && matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN) {
@@ -522,17 +545,17 @@ fn serve_client(channel: Channel, opts: &HostOptions, elevated: bool) -> Result<
 
     // The client proves the UDP path with an authenticated ping.
     let mut recv = Session::new(&key, Direction::HostToClient);
-    let send = Arc::new(Mutex::new(Session::new(&key, Direction::HostToClient)));
+    let send = Arc::new(Session::new(&key, Direction::HostToClient));
     socket.set_read_timeout(Some(Duration::from_millis(200)))?;
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut peer = None;
     while peer.is_none() && Instant::now() < deadline {
         let mut buf = [0u8; 2048];
         let Ok((n, from)) = socket.recv_from(&mut buf) else { continue };
-        if let Ok((Kind::Control, body)) = recv.open(&buf[..n]) {
-            if let Some(Control::Ping { id, client_us }) = Control::parse(&body) {
+        if let Ok((Kind::Control, body)) = recv.open_in_place(&mut buf[..n]) {
+            if let Some(Control::Ping { id, client_us }) = Control::parse(body) {
                 let pong = Control::Pong { id, client_us, host_us: qpc_us() };
-                let _ = socket.send_to(&send.lock().unwrap().seal(Kind::Control, &pong.to_bytes()), from);
+                let _ = socket.send_to(&send.seal(Kind::Control, &pong.to_bytes()), from);
                 peer = Some(from);
             }
         }
@@ -552,10 +575,10 @@ fn serve_client(channel: Channel, opts: &HostOptions, elevated: bool) -> Result<
         }
         let mut buf = [0u8; 2048];
         if let Ok((n, from)) = socket.recv_from(&mut buf) {
-            if let Ok((Kind::Control, body)) = recv.open(&buf[..n]) {
-                if let Some(Control::Ping { id, client_us }) = Control::parse(&body) {
+            if let Ok((Kind::Control, body)) = recv.open_in_place(&mut buf[..n]) {
+                if let Some(Control::Ping { id, client_us }) = Control::parse(body) {
                     let pong = Control::Pong { id, client_us, host_us: qpc_us() };
-                    let _ = socket.send_to(&send.lock().unwrap().seal(Kind::Control, &pong.to_bytes()), from);
+                    let _ = socket.send_to(&send.seal(Kind::Control, &pong.to_bytes()), from);
                 }
             }
         }
@@ -607,9 +630,9 @@ struct Shared {
     stop: AtomicBool,
     keyframe: AtomicBool,
     rate: Mutex<RateController>,
-    send: Arc<Mutex<Session>>,
+    send: Arc<Session>,
     peer: Mutex<SocketAddr>,
-    last_rx: Mutex<Instant>,
+    last_rx_us: AtomicU64,
     input_ack: AtomicU32,
     status: Mutex<(u16, u16, u16)>,
     /// Sender-thread stats since the last report: µs spent sending frames,
@@ -644,6 +667,10 @@ struct Shared {
     /// and that it changed since the stream last followed it.
     view: Mutex<Option<(u32, u32)>>,
     view_changed: AtomicBool,
+    /// Last pointer position from the client (`(1<<32) | (y<<16) | x` in 0..=65535
+    /// normalized stream coordinates; `0` = not yet received), used for NVENC
+    /// cursor-foveated ROI QP steering.
+    cursor_norm: AtomicU64,
     /// Ends the capture loop's paused wait at once (see [`Shared::wake`]).
     woken: Mutex<bool>,
     wake: std::sync::Condvar,
@@ -821,11 +848,8 @@ impl Shared {
 
     fn send(&self, socket: &UdpSocket, kind: Kind, body: &[u8]) {
         let peer = *self.peer.lock().unwrap();
-        // Sealed under the lock, sent outside it: a normal-priority thread
-        // preempted inside the send mustn't hold up the video and input-ack
-        // threads behind the lock. Packets may then leave slightly out of
-        // order — the client's replay window accepts 1024 of that.
-        let packet = self.send.lock().unwrap().seal(kind, body);
+        // Lock-free atomic nonce allocation + sealing: zero cross-thread contention.
+        let packet = self.send.seal(kind, body);
         let _ = socket.send_to(&packet, peer);
     }
 
@@ -1246,7 +1270,7 @@ pub(crate) fn stream(
     socket: UdpSocket,
     peer: SocketAddr,
     recv: Session,
-    send: Arc<Mutex<Session>>,
+    send: Arc<Session>,
     opts: &HostOptions,
     device_name: &str,
     fps: u32,
@@ -1265,7 +1289,7 @@ pub(crate) fn stream(
     // client doesn't wait out its silence timeout and sign in again.
     if let (Err(_), (Some(socket), send)) = (&result, farewell) {
         for _ in 0..3 {
-            let packet = send.lock().unwrap().seal(Kind::Control, &Control::Bye.to_bytes());
+            let packet = send.seal(Kind::Control, &Control::Bye.to_bytes());
             let _ = socket.send_to(&packet, peer);
         }
     }
@@ -1277,7 +1301,7 @@ fn stream_inner(
     socket: UdpSocket,
     peer: SocketAddr,
     recv: Session,
-    send: Arc<Mutex<Session>>,
+    send: Arc<Session>,
     opts: &HostOptions,
     device_name: &str,
     fps: u32,
@@ -1367,7 +1391,7 @@ fn stream_inner(
         rate: Mutex::new(rate),
         send,
         peer: Mutex::new(peer),
-        last_rx: Mutex::new(Instant::now()),
+        last_rx_us: AtomicU64::new(qpc_us()),
         input_ack: AtomicU32::new(0),
         status: Mutex::new((w as u16, h as u16, fps as u16)),
         pace_us: AtomicU64::new(0),
@@ -1385,6 +1409,7 @@ fn stream_inner(
         camera: Mutex::new(None),
         view: Mutex::new(None),
         view_changed: AtomicBool::new(false),
+        cursor_norm: AtomicU64::new(0),
         woken: Mutex::new(false),
         wake: std::sync::Condvar::new(),
     });
@@ -1546,6 +1571,8 @@ fn stream_inner(
     // The other switches this loop follows, read with those once a second
     // (not on every pass or frame).
     let mut toggles = LoopSwitches::read();
+    let mut last_roi_cursor: Option<(u32, u32)> = None;
+    let mut roi_was_active = false;
     // A failed encoder or a lost GPU (driver reset, device removed) costs a
     // pipeline rebuild, not the session — in direct mode ending the stream
     // would lock the PC. Failures in a row with no frame sent between them
@@ -1584,7 +1611,7 @@ fn stream_inner(
     // threads stopped, the client told, the host's audio restored.
     let mut run = || -> Result<StreamEnd, Box<dyn std::error::Error>> {
     while !shared.stop.load(Ordering::Relaxed) {
-        if shared.last_rx.lock().unwrap().elapsed() > CLIENT_TIMEOUT {
+        if qpc_us().saturating_sub(shared.last_rx_us.load(Ordering::Relaxed)) > CLIENT_TIMEOUT.as_micros() as u64 {
             tracing::info!("client went quiet; ending the stream");
             return Ok(StreamEnd::Lost);
         }
@@ -2176,7 +2203,7 @@ fn stream_inner(
                     }
                 }
             }
-            if last_status.elapsed() > Duration::from_millis(250) {
+            if last_status.elapsed() > status_every(shared.idle.load(Ordering::Relaxed)) {
                 shared.send_status(&socket);
                 last_status = Instant::now();
             }
@@ -2252,6 +2279,30 @@ fn stream_inner(
                 }
             }
         }
+        // Cursor-foveated NVENC ROI QP delta map (`roiqp`): sharpens the active
+        // work/text region around the user's pointer at low bitrates or in
+        // office mode without inflating total frame bitrate.
+        let use_roi = toggles.roi_qp && (bps < 12_000_000 || shared.office.load(Ordering::Relaxed));
+        if use_roi {
+            let packed = shared.cursor_norm.load(Ordering::Relaxed);
+            if (packed >> 32) != 0 {
+                let nx = (packed & 0xFFFF) as u64;
+                let ny = ((packed >> 16) & 0xFFFF) as u64;
+                let (sw, sh) = cap.stream;
+                let cx = ((nx * sw.max(1) as u64) / 65535) as u32;
+                let cy = ((ny * sh.max(1) as u64) / 65535) as u32;
+                let moved = last_roi_cursor.is_none_or(|(px, py)| cx.abs_diff(px) >= 16 || cy.abs_diff(py) >= 16);
+                if !roi_was_active || moved {
+                    enc.set_roi(&[], Some((cx, cy)), -5, 3);
+                    last_roi_cursor = Some((cx, cy));
+                    roi_was_active = true;
+                }
+            }
+        } else if roi_was_active {
+            enc.clear_roi();
+            roi_was_active = false;
+            last_roi_cursor = None;
+        }
         let t_enc = Instant::now();
         captures.note(capture_us);
         let out = match enc.encode(&tex) {
@@ -2271,6 +2322,7 @@ fn stream_inner(
                     Err(e) => return display_gone(e),
                 };
                 (last_tex, skipped) = (None, None);
+                (last_roi_cursor, roi_was_active) = (None, false);
                 captures = CaptureTimes::default();
                 perf.rebuilt();
                 resized(&shared, &socket, p.0.stream, fps);
@@ -2574,6 +2626,7 @@ struct LoopSwitches {
     copy_holds: bool,
     floor_busy: bool,
     clock_high: bool,
+    roi_qp: bool,
     link_tuning: rdp_gpu::hyper::LinkTuning,
 }
 
@@ -2589,6 +2642,7 @@ impl LoopSwitches {
             copy_holds: ab("copyholds", true),
             floor_busy: ab("floorbusy", true),
             clock_high: ab("clockhigh", true),
+            roi_qp: ab("roiqp", true),
             link_tuning: rdp_gpu::hyper::LinkTuning {
                 vbv_cap: ab("vbvcap", true),
                 preset_follow: ab("presetfollow", false),
@@ -2924,6 +2978,8 @@ fn rate_switches() -> rdp_hyper::rate::Switches {
         one_repair: ab("onerepair", true),
         brink: ab("brink", true),
         stall_stays: ab("stallstays", true),
+        trendline: ab("trendline", true),
+        burst_fec: ab("burstfec", true),
     }
 }
 
@@ -3125,10 +3181,9 @@ fn sender_loop(socket: UdpSocket, shared: Arc<Shared>, frames: std::sync::mpsc::
                 batch.flush(&socket);
                 timer.sleep(Duration::from_secs_f64(ahead));
             }
-            // Sealed straight into the batch (the same bytes as `seal`, no
-            // packet of its own); the send lock held for the sealing only.
+            // Sealed straight into the batch lock-free (no packet alloc, no mutex).
             let len = body.len() + rdp_hyper::wire::OVERHEAD;
-            batch.push_with(&socket, peer, len, |out| shared.send.lock().unwrap().seal_into(Kind::Video, body, out));
+            batch.push_with(&socket, peer, len, |out| shared.send.seal_into(Kind::Video, body, out));
             sent += len;
             bodies += body.len();
         };
@@ -3231,6 +3286,9 @@ fn receive_loop(
     };
     let (mut pause_poll, mut rx_wait, mut input_wake, mut rx_switches_read) = rx_switches();
     let mut buf = [0u8; 2048];
+    let mut last_peer = *shared.peer.lock().unwrap();
+    let mut input_events: Vec<InputEvent> = Vec::with_capacity(64);
+    let mut inputs_scratch: Vec<windows::Win32::UI::Input::KeyboardAndMouse::INPUT> = Vec::with_capacity(64);
     while !shared.stop.load(Ordering::Relaxed) {
         if rx_switches_read.elapsed() >= Duration::from_secs(1) {
             (pause_poll, rx_wait, input_wake, rx_switches_read) = rx_switches();
@@ -3267,18 +3325,20 @@ fn receive_loop(
             crate::hyper_direct::comeback(&socket, &buf[..n], from, peer);
             continue;
         }
-        let Ok((kind, body)) = recv.open(&buf[..n]) else { continue };
-        *shared.last_rx.lock().unwrap() = Instant::now();
-        {
+        let Ok((kind, body)) = recv.open_in_place(&mut buf[..n]) else { continue };
+        let rx_now_us = qpc_us();
+        shared.last_rx_us.store(rx_now_us, Ordering::Relaxed);
+        if from != last_peer {
             let mut peer = shared.peer.lock().unwrap();
             if *peer != from {
                 tracing::info!(old = %*peer, new = %from, "client address changed");
                 *peer = from;
             }
+            last_peer = from;
         }
         match kind {
             Kind::Input => {
-                shared.last_input_us.store(qpc_us(), Ordering::Relaxed);
+                shared.last_input_us.store(rx_now_us, Ordering::Relaxed);
                 // Someone is using the stream, so someone sees it, whatever
                 // the client last said (`inputwake`; see `INPUT_SHOWS_FOR`).
                 if shared.paused.load(Ordering::Relaxed) && input_wake {
@@ -3286,14 +3346,20 @@ fn receive_loop(
                     tracing::info!("input from a client marked hidden: streaming again");
                     shared.wake();
                 }
-                let events = input.receive(&body);
+                input.receive_into(body, &mut input_events);
                 // Follow the input desktop (lock screen, UAC) — only possible
                 // as SYSTEM; harmless otherwise.
                 rdp_gpu::hyper::attach_input_desktop();
-                for e in &events {
+                for e in &input_events {
                     held.note(e);
+                    match *e {
+                        InputEvent::MouseAbs { x, y } | InputEvent::Touch { x, y, .. } => {
+                            shared.cursor_norm.store((1u64 << 32) | ((y as u64) << 16) | (x as u64), Ordering::Relaxed);
+                        }
+                        _ => {}
+                    }
                 }
-                inject(&events, desktop, touch_owner);
+                inject_with_scratch(&input_events, desktop, touch_owner, &mut inputs_scratch);
                 shared.input_ack.store(input.applied(), Ordering::Relaxed);
                 if last_ack.elapsed() >= Duration::from_millis(4) {
                     acked = input.applied();
@@ -3301,7 +3367,7 @@ fn receive_loop(
                     shared.send_status(&socket);
                 }
             }
-            Kind::Control => match Control::parse(&body) {
+            Kind::Control => match Control::parse(body) {
                 Some(Control::Ping { id, client_us }) => {
                     let pong = Control::Pong { id, client_us, host_us: qpc_us() };
                     shared.send(&socket, Kind::Control, &pong.to_bytes());
@@ -3480,9 +3546,19 @@ fn receive_loop(
 }
 
 /// Replay client input on this desktop.
-fn inject(events: &[InputEvent], _desktop: (u32, u32), owner: u64) {
-    use windows::Win32::UI::Input::KeyboardAndMouse::*;
+fn inject(events: &[InputEvent], desktop: (u32, u32), owner: u64) {
     let mut inputs = Vec::with_capacity(events.len());
+    inject_with_scratch(events, desktop, owner, &mut inputs);
+}
+
+fn inject_with_scratch(
+    events: &[InputEvent],
+    _desktop: (u32, u32),
+    owner: u64,
+    inputs: &mut Vec<windows::Win32::UI::Input::KeyboardAndMouse::INPUT>,
+) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::*;
+    inputs.clear();
     let mouse = |dx: i32, dy: i32, data: i32, flags: MOUSE_EVENT_FLAGS| INPUT {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 {
@@ -3495,72 +3571,78 @@ fn inject(events: &[InputEvent], _desktop: (u32, u32), owner: u64) {
             ki: KEYBDINPUT { wVk: VIRTUAL_KEY(0), wScan: scan, dwFlags: flags, time: 0, dwExtraInfo: 0 },
         },
     };
-    for step in injections(events) {
-        let ev = match step {
-            Injection::Other(ev) => ev,
-            Injection::Touch(fingers) => {
-                // In order with the mouse and keys before it.
-                if !inputs.is_empty() {
-                    unsafe {
-                        SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    let push_non_touch = |ev: InputEvent, inputs: &mut Vec<INPUT>| match ev {
+        InputEvent::Key { scancode, extended, down } => {
+            let mut f = KEYEVENTF_SCANCODE;
+            if extended {
+                f |= KEYEVENTF_EXTENDEDKEY;
+            }
+            if !down {
+                f |= KEYEVENTF_KEYUP;
+            }
+            inputs.push(key(scancode, f));
+        }
+        InputEvent::Char { code, down } => {
+            let mut f = KEYEVENTF_UNICODE;
+            if !down {
+                f |= KEYEVENTF_KEYUP;
+            }
+            inputs.push(key(code, f));
+        }
+        // 0..=65535 across the primary monitor, which is the one streamed.
+        InputEvent::MouseAbs { x, y } => {
+            inputs.push(mouse(x as i32, y as i32, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE));
+        }
+        InputEvent::MouseRel { dx, dy } => inputs.push(mouse(dx as i32, dy as i32, 0, MOUSEEVENTF_MOVE)),
+        InputEvent::Button { button, down } => {
+            let (flags, data) = match (button, down) {
+                (0, true) => (MOUSEEVENTF_LEFTDOWN, 0),
+                (0, false) => (MOUSEEVENTF_LEFTUP, 0),
+                (1, true) => (MOUSEEVENTF_RIGHTDOWN, 0),
+                (1, false) => (MOUSEEVENTF_RIGHTUP, 0),
+                (2, true) => (MOUSEEVENTF_MIDDLEDOWN, 0),
+                (2, false) => (MOUSEEVENTF_MIDDLEUP, 0),
+                (3, true) => (MOUSEEVENTF_XDOWN, 1),
+                (3, false) => (MOUSEEVENTF_XUP, 1),
+                (4, true) => (MOUSEEVENTF_XDOWN, 2),
+                (4, false) => (MOUSEEVENTF_XUP, 2),
+                _ => return,
+            };
+            inputs.push(mouse(0, 0, data, flags));
+        }
+        InputEvent::Wheel { delta, horizontal } => {
+            let flags = if horizontal { MOUSEEVENTF_HWHEEL } else { MOUSEEVENTF_WHEEL };
+            inputs.push(mouse(0, 0, delta as i32, flags));
+        }
+        InputEvent::SecureAttention => send_sas(),
+        InputEvent::Touch { .. } => {}
+    };
+    // Fast path: 99%+ of input packets are mouse/keyboard with no touch events —
+    // avoid allocating the intermediate `Vec<Injection>`.
+    if !events.iter().any(|e| matches!(e, InputEvent::Touch { .. })) {
+        for &ev in events {
+            push_non_touch(ev, inputs);
+        }
+    } else {
+        for step in injections(events) {
+            match step {
+                Injection::Other(ev) => push_non_touch(ev, inputs),
+                Injection::Touch(fingers) => {
+                    // In order with the mouse and keys before it.
+                    if !inputs.is_empty() {
+                        unsafe {
+                            SendInput(inputs, std::mem::size_of::<INPUT>() as i32);
+                        }
+                        inputs.clear();
                     }
-                    inputs.clear();
+                    crate::hyper_touch::apply_frame(owner, &fingers);
                 }
-                crate::hyper_touch::apply_frame(owner, &fingers);
-                continue;
             }
-        };
-        match ev {
-            InputEvent::Key { scancode, extended, down } => {
-                let mut f = KEYEVENTF_SCANCODE;
-                if extended {
-                    f |= KEYEVENTF_EXTENDEDKEY;
-                }
-                if !down {
-                    f |= KEYEVENTF_KEYUP;
-                }
-                inputs.push(key(scancode, f));
-            }
-            InputEvent::Char { code, down } => {
-                let mut f = KEYEVENTF_UNICODE;
-                if !down {
-                    f |= KEYEVENTF_KEYUP;
-                }
-                inputs.push(key(code, f));
-            }
-            // 0..=65535 across the primary monitor, which is the one streamed.
-            InputEvent::MouseAbs { x, y } => {
-                inputs.push(mouse(x as i32, y as i32, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE));
-            }
-            InputEvent::MouseRel { dx, dy } => inputs.push(mouse(dx as i32, dy as i32, 0, MOUSEEVENTF_MOVE)),
-            InputEvent::Button { button, down } => {
-                let (flags, data) = match (button, down) {
-                    (0, true) => (MOUSEEVENTF_LEFTDOWN, 0),
-                    (0, false) => (MOUSEEVENTF_LEFTUP, 0),
-                    (1, true) => (MOUSEEVENTF_RIGHTDOWN, 0),
-                    (1, false) => (MOUSEEVENTF_RIGHTUP, 0),
-                    (2, true) => (MOUSEEVENTF_MIDDLEDOWN, 0),
-                    (2, false) => (MOUSEEVENTF_MIDDLEUP, 0),
-                    (3, true) => (MOUSEEVENTF_XDOWN, 1),
-                    (3, false) => (MOUSEEVENTF_XUP, 1),
-                    (4, true) => (MOUSEEVENTF_XDOWN, 2),
-                    (4, false) => (MOUSEEVENTF_XUP, 2),
-                    _ => continue,
-                };
-                inputs.push(mouse(0, 0, data, flags));
-            }
-            InputEvent::Wheel { delta, horizontal } => {
-                let flags = if horizontal { MOUSEEVENTF_HWHEEL } else { MOUSEEVENTF_WHEEL };
-                inputs.push(mouse(0, 0, delta as i32, flags));
-            }
-            InputEvent::SecureAttention => send_sas(),
-            // (Gathered into frames: `Injection::Touch`.)
-            InputEvent::Touch { .. } => {}
         }
     }
     if !inputs.is_empty() {
         unsafe {
-            SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+            SendInput(inputs, std::mem::size_of::<INPUT>() as i32);
         }
     }
 }
@@ -4060,12 +4142,27 @@ fn is_elevated() -> bool {
 /// Host clock in µs on the same base as Desktop Duplication's present times.
 pub fn qpc_us() -> u64 {
     use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
-    let (mut c, mut f) = (0i64, 0i64);
+    // Cache frequency once per process (saves a second QPC syscall per call);
+    // fast-path 10 MHz (standard Windows QPC) to exact `/ 10` (single constant-mul).
+    static FREQ_SCALE: std::sync::OnceLock<(u64, f64)> = std::sync::OnceLock::new();
+    let &(freq, scale) = FREQ_SCALE.get_or_init(|| {
+        let mut f = 0i64;
+        unsafe {
+            let _ = QueryPerformanceFrequency(&mut f);
+        }
+        let fq = f.max(1) as u64;
+        (fq, 1_000_000.0 / fq as f64)
+    });
+    let mut c = 0i64;
     unsafe {
         let _ = QueryPerformanceCounter(&mut c);
-        let _ = QueryPerformanceFrequency(&mut f);
     }
-    (c as f64 * 1_000_000.0 / f.max(1) as f64) as u64
+    let c = c.max(0) as u64;
+    if freq == 10_000_000 {
+        c / 10
+    } else {
+        (c as f64 * scale) as u64
+    }
 }
 
 /// `rdpio --hyper-install`: start the agent elevated at every logon, and let
@@ -4157,7 +4254,7 @@ pub fn selftest(secs: u64) -> Result<(), Box<dyn std::error::Error>> {
     let mut csend = Session::new(&key, Direction::ClientToHost);
     let mut crecv = Session::new(&key, Direction::ClientToHost);
     let mut hrecv = Session::new(&key, Direction::HostToClient);
-    let hsend = Arc::new(Mutex::new(Session::new(&key, Direction::HostToClient)));
+    let hsend = Arc::new(Session::new(&key, Direction::HostToClient));
     // The first ping tells the host where the client is.
     client.send(&csend.seal(Kind::Control, &Control::Ping { id: 1, client_us: 0 }.to_bytes()))?;
     let mut buf = [0u8; 2048];

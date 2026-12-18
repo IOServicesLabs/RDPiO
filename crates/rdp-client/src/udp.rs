@@ -179,11 +179,8 @@ impl Read for UdpReliable {
                 return Err(io::Error::new(io::ErrorKind::TimedOut, "rdp-udp read timeout"));
             }
         }
-        let n = buf.len().min(self.inbox.len());
-        for slot in buf.iter_mut().take(n) {
-            *slot = self.inbox.pop_front().expect("inbox non-empty");
-        }
-        Ok(n)
+        // Bulk slice copy out of VecDeque's ring slices instead of byte-by-byte pop_front.
+        Read::read(&mut self.inbox, buf)
     }
 }
 
@@ -227,6 +224,7 @@ pub struct UdpTunnel {
     /// (`PayloadLength` up to 65535) can span several TLS records / datagrams, so
     /// [`Self::recv`] buffers here and only yields whole PDUs.
     rx: Vec<u8>,
+    rx_head: usize,
 }
 
 impl UdpTunnel {
@@ -245,6 +243,7 @@ impl UdpTunnel {
         debug: bool,
     ) -> io::Result<Self> {
         let socket = UdpSocket::bind(("0.0.0.0", 0))?;
+        crate::hyper_client::set_socket_buffers(&socket);
         socket.connect(server)?;
         socket.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
 
@@ -337,7 +336,8 @@ impl UdpTunnel {
                 Ok(Self {
                     tls,
                     stats,
-                    rx: Vec::new(),
+                    rx: Vec::with_capacity(TUNNEL_READ_BUF * 2),
+                    rx_head: 0,
                 })
             }
             Some(hr) => Err(io::Error::other(format!(
@@ -368,12 +368,23 @@ impl UdpTunnel {
         loop {
             // Frame anything already buffered before touching the socket, so
             // several PDUs delivered in one record drain across successive calls.
-            if let Some((consumed, pdu)) = rdp_channels::emt::take_pdu(&self.rx) {
-                self.rx.drain(..consumed);
+            if let Some((consumed, pdu)) = rdp_channels::emt::take_pdu(&self.rx[self.rx_head..]) {
+                self.rx_head += consumed;
+                if self.rx_head == self.rx.len() {
+                    self.rx.clear();
+                    self.rx_head = 0;
+                }
                 if pdu.action == rdp_channels::emt::ACTION_DATA {
                     return Ok(pdu.payload);
                 }
                 continue; // control PDU — skip it and frame the next
+            }
+            // Compact only when consumed prefix is sizable.
+            if self.rx_head > 0 && (self.rx_head >= 32 * 1024 || self.rx.len() + TUNNEL_READ_BUF > self.rx.capacity()) {
+                let rem = self.rx.len() - self.rx_head;
+                self.rx.copy_within(self.rx_head.., 0);
+                self.rx.truncate(rem);
+                self.rx_head = 0;
             }
             // Incomplete: pull one more chunk of decrypted plaintext. A timeout
             // propagates out as an error and ends the poll.

@@ -76,18 +76,41 @@ cbuffer Params : register(b0) {
     uint region_y;
     uint region_w;
     uint region_h;
+    float chroma_guide; // 0..1 luma-guided bilateral 4:2:0 chroma recovery
+    float deblock;      // 0..1 edge-preserving FP16 WAN deblocking / deringing
 };
 
+// BT.709 studio-range YCbCr → RGB (matches D3D11 NV12 shader & CPU YUV).
 static const float3x3 yuv_to_rgb = {
-    1.16438356,  0.0,        1.59602678,
-    1.16438356, -0.39176229,-0.81296764,
-    1.16438356,  2.01723214, 0.0
+    1.1640625,  0.0,        1.7929688,
+    1.1640625, -0.2148438, -0.5312500,
+    1.1640625,  2.1132813,  0.0
 };
 
 // ByteAddressBuffer loads whole 32-bit words at 4-byte-aligned addresses;
 // extract the single byte the address actually names.
 uint load_byte(uint addr) {
     return (nv12.Load(addr & ~3u) >> ((addr & 3u) * 8u)) & 0xffu;
+}
+
+float2 load_uv(uint uv_start, uint stride, uint cx, uint cy) {
+    uint addr = uv_start + cy * stride + cx * 2u;
+    uint word = nv12.Load(addr & ~3u);
+    uint shift = (addr & 3u) * 8u;
+    uint u = (word >> shift) & 0xffu;
+    uint v = (word >> (shift + 8u)) & 0xffu;
+    return float2(u, v) * (1.0 / 255.0) - (128.0 / 255.0);
+}
+
+// Average luma of the 2x2 block belonging to 4:2:0 chroma texel (cx, cy).
+min16float load_y2x2(uint cx, uint cy, uint w, uint h) {
+    uint x0 = min(cx * 2u, w - 1u);
+    uint x1 = min(x0 + 1u, w - 1u);
+    uint y0 = min(cy * 2u, h - 1u);
+    uint y1 = min(y0 + 1u, h - 1u);
+    uint s = load_byte(y0 * w + x0) + load_byte(y0 * w + x1)
+           + load_byte(y1 * w + x0) + load_byte(y1 * w + x1);
+    return min16float(float(s) * (0.25 / 255.0));
 }
 
 [numthreads(8, 8, 1)]
@@ -100,16 +123,65 @@ void cs_main(uint3 id : SV_DispatchThreadID) {
     uint dy = sy + dest_y;
     if (dx >= fb_width || dy >= fb_height) return;
 
-    float y = load_byte(sy * width + sx) / 255.0;
+    min16float yc = min16float(load_byte(sy * width + sx) * (1.0 / 255.0));
 
-    uint uv_row = sy / 2;
-    uint uv_col = (sx / 2) * 2;
-    uint uv_base = width * height + uv_row * width + uv_col;
-    float u = load_byte(uv_base) / 255.0 - 0.5;
-    float v = load_byte(uv_base + 1) / 255.0 - 0.5;
+    // Bilinear / luma-guided bilateral 4:2:0 left-sited chroma interpolation.
+    uint uv_start = width * height;
+    uint max_cx = width / 2u - 1u;
+    uint max_cy = height / 2u - 1u;
+    uint cx0 = min(sx >> 1u, max_cx);
+    uint cx1 = min(cx0 + (sx & 1u), max_cx);
+    int cy_base = int(sy >> 1u);
+    uint cy0 = (sy & 1u) == 0u ? uint(max(cy_base - 1, 0)) : min(uint(cy_base), max_cy);
+    uint cy1 = (sy & 1u) == 0u ? min(uint(cy_base), max_cy) : min(uint(cy_base + 1), max_cy);
+    min16float wx = (sx & 1u) != 0u ? min16float(0.5) : min16float(0.0);
+    min16float wy = (sy & 1u) == 0u ? min16float(0.75) : min16float(0.25);
 
-    float3 yuv = float3(y - 16.0 / 255.0, u, v);
-    // Matrix times column vector: each row above is one output channel.
+    min16float2 c00 = min16float2(load_uv(uv_start, width, cx0, cy0));
+    min16float2 c10 = min16float2(load_uv(uv_start, width, cx1, cy0));
+    min16float2 c01 = min16float2(load_uv(uv_start, width, cx0, cy1));
+    min16float2 c11 = min16float2(load_uv(uv_start, width, cx1, cy1));
+
+    min16float w00 = (min16float(1.0) - wx) * (min16float(1.0) - wy);
+    min16float w10 = wx * (min16float(1.0) - wy);
+    min16float w01 = (min16float(1.0) - wx) * wy;
+    min16float w11 = wx * wy;
+    min16float2 uv = c00 * w00 + c10 * w10 + c01 * w01 + c11 * w11;
+
+    if (chroma_guide > 0.001) {
+        min16float y00 = load_y2x2(cx0, cy0, width, height);
+        min16float y10 = load_y2x2(cx1, cy0, width, height);
+        min16float y01 = load_y2x2(cx0, cy1, width, height);
+        min16float y11 = load_y2x2(cx1, cy1, width, height);
+        const min16float k = min16float(128.0);
+        min16float d00 = yc - y00; min16float b00 = w00 * rcp(min16float(1.0) + k * d00 * d00);
+        min16float d10 = yc - y10; min16float b10 = w10 * rcp(min16float(1.0) + k * d10 * d10);
+        min16float d01 = yc - y01; min16float b01 = w01 * rcp(min16float(1.0) + k * d01 * d01);
+        min16float d11 = yc - y11; min16float b11 = w11 * rcp(min16float(1.0) + k * d11 * d11);
+        min16float bsum = b00 + b10 + b01 + b11 + min16float(1e-4);
+        min16float2 c_bilat = (c00 * b00 + c10 * b10 + c01 * b01 + c11 * b11) * rcp(bsum);
+        uv = lerp(uv, c_bilat, min16float(chroma_guide));
+    }
+
+    if (deblock > 0.001) {
+        min16float yW = min16float(load_byte(sy * width + (sx > 0u ? sx - 1u : 0u)) * (1.0 / 255.0));
+        min16float yE = min16float(load_byte(sy * width + min(sx + 1u, width - 1u)) * (1.0 / 255.0));
+        min16float yN = min16float(load_byte((sy > 0u ? sy - 1u : 0u) * width + sx) * (1.0 / 255.0));
+        min16float yS = min16float(load_byte(min(sy + 1u, height - 1u) * width + sx) * (1.0 / 255.0));
+        bool seam_h = ((sx & 7u) == 0u) || ((sx & 7u) == 7u);
+        bool seam_v = ((sy & 7u) == 0u) || ((sy & 7u) == 7u);
+        min16float str = min16float(deblock);
+        min16float sh = str * (seam_h ? min16float(0.55) : min16float(0.28));
+        min16float sv = str * (seam_v ? min16float(0.55) : min16float(0.28));
+        min16float inv_var = lerp(min16float(1200.0), min16float(260.0), str);
+        min16float dW = yW - yc; min16float rW = rcp(min16float(1.0) + inv_var * dW * dW); min16float wW = sh * rW * rW;
+        min16float dE = yE - yc; min16float rE = rcp(min16float(1.0) + inv_var * dE * dE); min16float wE = sh * rE * rE;
+        min16float dN = yN - yc; min16float rN = rcp(min16float(1.0) + inv_var * dN * dN); min16float wN = sv * rN * rN;
+        min16float dS = yS - yc; min16float rS = rcp(min16float(1.0) + inv_var * dS * dS); min16float wS = sv * rS * rS;
+        yc = (yc + wW * yW + wE * yE + wN * yN + wS * yS) * rcp(min16float(1.0) + wW + wE + wN + wS);
+    }
+
+    float3 yuv = float3(float(yc) - 16.0 / 255.0, float(uv.x), float(uv.y));
     float3 rgb = mul(yuv_to_rgb, yuv);
     framebuffer[uint2(dx, dy)] = float4(saturate(rgb), 1.0);
 }
@@ -380,7 +452,9 @@ pub struct D3D12Renderer {
     device: ID3D12Device,
     queue: ID3D12CommandQueue,
     allocator: ID3D12CommandAllocator,
-    // The current in-flight command list, if one has been opened.
+    /// Persistent command list reused via `Reset()` instead of `CreateCommandList` per frame.
+    reusable_list: Option<ID3D12GraphicsCommandList>,
+    // The current open command list, if one is actively recording.
     list: Option<ID3D12GraphicsCommandList>,
     swap_chain: IDXGISwapChain3,
     sc_width: u32,
@@ -410,9 +484,10 @@ pub struct D3D12Renderer {
     /// `dest_y`, `fb_width`, `fb_height`).
     constant_buffer: ID3D12Resource,
     cb_addr: *mut u8,
-    /// Upload heap for NV12 frames and RGBA rectangles.
+    /// Upload heap for NV12 frames and RGBA rectangles (linearly sub-allocated per command list).
     upload_buffer: Option<ID3D12Resource>,
     upload_capacity: usize,
+    upload_offset: usize,
     upload_addr: *mut u8,
     /// Current NV12 input size and its default-heap resource (byte-address buffer).
     nv12_input: Option<ID3D12Resource>,
@@ -420,6 +495,8 @@ pub struct D3D12Renderer {
     upscaler: Upscaler,
     /// RCAS sharpen strength `0.0..=1.0` (`0.0` = off), see [`Self::set_sharpen`].
     sharpen: f32,
+    /// WAN stream-quality enhancement `(chroma_guide, deblock)` in `0.0..=1.0`.
+    wan_enhance: (f32, f32),
     primary_src: (u32, u32),
     /// Primary swapchain's framebuffer slice size in per-monitor mode
     /// (`None` = swapchain-sized, 1:1).
@@ -479,7 +556,7 @@ impl D3D12Renderer {
                     Stereo: false.into(),
                     SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                     BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                    BufferCount: 2,
+                    BufferCount: 3,
                     Scaling: DXGI_SCALING_STRETCH,
                     SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                     AlphaMode: DXGI_ALPHA_MODE_UNSPECIFIED,
@@ -536,6 +613,7 @@ impl D3D12Renderer {
                 device,
                 queue,
                 allocator,
+                reusable_list: None,
                 list: None,
                 swap_chain,
                 sc_width: width,
@@ -560,11 +638,13 @@ impl D3D12Renderer {
                 cb_addr,
                 upload_buffer: None,
                 upload_capacity: 0,
+                upload_offset: 0,
                 upload_addr: std::ptr::null_mut(),
                 nv12_input: None,
                 nv12_capacity: 0,
                 upscaler: Upscaler::default(),
                 sharpen: 0.0,
+                wan_enhance: (0.0, 0.0),
                 primary_src: (0, 0),
                 primary_src_size: None,
                 scale_root: None,
@@ -625,7 +705,7 @@ impl D3D12Renderer {
                         Constants: windows::Win32::Graphics::Direct3D12::D3D12_ROOT_CONSTANTS {
                             ShaderRegister: 0,
                             RegisterSpace: 0,
-                            Num32BitValues: 10,
+                            Num32BitValues: 12,
                         },
                     },
                     ShaderVisibility: windows::Win32::Graphics::Direct3D12::D3D12_SHADER_VISIBILITY_ALL,
@@ -747,12 +827,19 @@ impl D3D12Renderer {
             if self.list.is_none() {
                 self.wait_for_fence();
                 self.allocator.Reset()?;
-                let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(
-                    0,
-                    D3D12_COMMAND_LIST_TYPE_DIRECT,
-                    &self.allocator,
-                    None,
-                )?;
+                self.upload_offset = 0;
+                let list = match self.reusable_list.take() {
+                    Some(l) => {
+                        l.Reset(&self.allocator, None)?;
+                        l
+                    }
+                    None => self.device.CreateCommandList(
+                        0,
+                        D3D12_COMMAND_LIST_TYPE_DIRECT,
+                        &self.allocator,
+                        None,
+                    )?,
+                };
                 self.list = Some(list);
             }
             Ok(())
@@ -792,31 +879,17 @@ impl D3D12Renderer {
             self.queue.ExecuteCommandLists(&lists);
             self.fence_value += 1;
             self.queue.Signal(&self.fence, self.fence_value)?;
+            self.reusable_list = Some(list);
+            self.upload_offset = 0;
             Ok(())
         }
     }
 
     /// Close the current command list, execute it, and wait for completion.
     fn submit_and_wait(&mut self) -> WinResult<()> {
-        unsafe {
-            let list = match self.list.take() {
-                Some(l) => l,
-                None => return Ok(()),
-            };
-            list.Close()?;
-            let lists = [Some(list.cast::<windows::Win32::Graphics::Direct3D12::ID3D12CommandList>()?)];
-            self.queue.ExecuteCommandLists(&lists);
-            self.fence_value += 1;
-            self.queue.Signal(&self.fence, self.fence_value)?;
-            if self.fence.GetCompletedValue() < self.fence_value {
-                self.fence.SetEventOnCompletion(self.fence_value, self.fence_event)?;
-                let _ = windows::Win32::System::Threading::WaitForSingleObject(
-                    self.fence_event,
-                    5000,
-                );
-            }
-            Ok(())
-        }
+        self.flush_list()?;
+        self.wait_for_fence();
+        Ok(())
     }
 
     /// Ensure `self.upload_buffer` can hold at least `size` bytes.
@@ -877,6 +950,12 @@ impl D3D12Renderer {
         if self.sharpen > 0.0 {
             tracing::info!(strength = self.sharpen, "D3D12 RCAS sharpen enabled");
         }
+    }
+
+    /// Configure the fused FP16 NV12→RGBA WAN enhancement compute shader
+    /// (`chroma_guide`, `deblock` in `0.0..=1.0`).
+    pub fn set_wan_enhance(&mut self, chroma_guide: f32, deblock: f32) {
+        self.wan_enhance = (chroma_guide.clamp(0.0, 1.0), deblock.clamp(0.0, 1.0));
     }
 
     /// Set the framebuffer slice the primary swapchain presents from (offset +
@@ -975,8 +1054,32 @@ impl D3D12Renderer {
                 },
                 ..Default::default()
             };
-            list.ResourceBarrier(&[barrier]);
+            let barriers = [barrier];
+            list.ResourceBarrier(&barriers);
+            // Reclaim COM ref held inside ManuallyDrop so backbuffers & textures never leak!
+            for b in barriers {
+                let t = core::mem::ManuallyDrop::into_inner(b.Anonymous.Transition);
+                let _ = core::mem::ManuallyDrop::into_inner(t.pResource);
+            }
         }
+    }
+
+    /// Sub-allocate `need` bytes (aligned to 512 bytes for D3D12 texture placement)
+    /// inside `upload_buffer`, flushing only if the staging ring runs out of room.
+    fn alloc_upload(&mut self, need: usize) -> WinResult<usize> {
+        let aligned_off = align_up(self.upload_offset, 512);
+        if self.upload_buffer.is_some() && aligned_off + need <= self.upload_capacity {
+            self.upload_offset = aligned_off + need;
+            return Ok(aligned_off);
+        }
+        // Only flush when the upload ring actually wraps or must grow.
+        if self.list.is_some() {
+            self.submit_and_wait()?;
+        }
+        let target_cap = need.max(8 * 1024 * 1024);
+        self.ensure_upload(target_cap)?;
+        self.upload_offset = need;
+        Ok(0)
     }
 
     /// Upload an RGBA rectangle into the framebuffer.
@@ -1008,21 +1111,20 @@ impl D3D12Renderer {
         }
         // Staged rows go at the pitch a texture copy needs (a multiple of 256).
         let pitch = (cw * 4).next_multiple_of(256);
-        // Copies recorded earlier read the staging buffer when the list runs:
-        // finish them before it's overwritten (or replaced).
-        if self.list.is_some() {
-            let _ = self.submit_and_wait();
-        }
-        if let Err(e) = self.ensure_upload((pitch * ch) as usize) {
-            tracing::warn!(error = %e, "D3D12 upload buffer allocation failed");
-            return;
-        }
+        let need_bytes = (pitch * ch) as usize;
+        let offset = match self.alloc_upload(need_bytes) {
+            Ok(off) => off,
+            Err(e) => {
+                tracing::warn!(error = %e, "D3D12 upload buffer allocation failed");
+                return;
+            }
+        };
         let Some(fb) = self.framebuffer.clone() else { return };
         let Some(upload) = self.upload_buffer.clone() else { return };
         unsafe {
             for row in 0..ch {
                 let src = (row * w * 4) as usize;
-                let dst = (row * pitch) as usize;
+                let dst = offset + (row * pitch) as usize;
                 std::ptr::copy_nonoverlapping(
                     rgba.as_ptr().add(src),
                     self.upload_addr.add(dst),
@@ -1042,7 +1144,7 @@ impl D3D12Renderer {
                 Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
                     PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                        Offset: 0,
+                        Offset: offset as u64,
                         Footprint: windows::Win32::Graphics::Direct3D12::D3D12_SUBRESOURCE_FOOTPRINT {
                             Format: DXGI_FORMAT_R8G8B8A8_UNORM,
                             Width: cw,
@@ -1123,16 +1225,13 @@ impl D3D12Renderer {
             tracing::warn!(error = %e, "D3D12 NV12 buffer allocation failed");
             return false;
         }
-        // Copies recorded earlier read the staging buffer when the list runs:
-        // finish them before it's overwritten (or replaced) — then make sure
-        // it holds the whole frame.
-        if self.list.is_some() {
-            let _ = self.submit_and_wait();
-        }
-        if let Err(e) = self.ensure_upload(need) {
-            tracing::warn!(error = %e, "D3D12 upload buffer allocation failed");
-            return false;
-        }
+        let offset = match self.alloc_upload(need) {
+            Ok(off) => off,
+            Err(e) => {
+                tracing::warn!(error = %e, "D3D12 upload buffer allocation failed");
+                return false;
+            }
+        };
         let Some(fb) = self.framebuffer.clone() else { return false };
         let Some(nv12_buf) = self.nv12_input.clone() else { return false };
         let Some(upload) = self.upload_buffer.clone() else { return false };
@@ -1144,7 +1243,7 @@ impl D3D12Renderer {
         let device = self.device.clone();
         let fb_width = self.fb_width;
         unsafe {
-            std::ptr::copy_nonoverlapping(nv12.as_ptr(), self.upload_addr, need);
+            std::ptr::copy_nonoverlapping(nv12.as_ptr(), self.upload_addr.add(offset), need);
             let _ = self.begin_list();
             let list = self.list.as_ref().unwrap();
 
@@ -1154,9 +1253,7 @@ impl D3D12Renderer {
                 D3D12_RESOURCE_STATE_COMMON,
                 D3D12_RESOURCE_STATE_COPY_DEST,
             );
-            // Buffer to buffer (a texture copy between buffers is invalid: the
-            // list wouldn't even close, and the frame was lost).
-            list.CopyBufferRegion(&nv12_buf, 0, &upload, 0, need as u64);
+            list.CopyBufferRegion(&nv12_buf, 0, &upload, offset as u64, need as u64);
             Self::transition(
                 list,
                 &nv12_buf,
@@ -1246,6 +1343,8 @@ impl D3D12Renderer {
                     ry,
                     rw,
                     rh,
+                    self.wan_enhance.0.to_bits(),
+                    self.wan_enhance.1.to_bits(),
                 ];
                 list.SetComputeRoot32BitConstants(
                     0,
@@ -1260,6 +1359,12 @@ impl D3D12Renderer {
                 list,
                 &fb,
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COMMON,
+            );
+            Self::transition(
+                list,
+                &nv12_buf,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                 D3D12_RESOURCE_STATE_COMMON,
             );
         }
@@ -1417,6 +1522,8 @@ impl D3D12Renderer {
                 &src_loc,
                 Some(&src_box),
             );
+            let _ = core::mem::ManuallyDrop::into_inner(src_loc.pResource);
+            let _ = core::mem::ManuallyDrop::into_inner(dst_loc.pResource);
             Self::transition(list, src, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
             Self::transition(list, dst, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
         }
@@ -1519,11 +1626,11 @@ impl D3D12Renderer {
     /// The D3D12 backend fills the framebuffer with `rgba` through an upload copy
     /// and then presents.
     pub fn present_clear(&mut self, rgba: [f32; 4]) -> WinResult<()> {
-        self.wait_for_frame();
-        self.submit_and_wait()?;
+        // NOTE: do NOT call `wait_for_frame()` here — `present_frame()` at the end
+        // already waits once; waiting twice without an intervening Present stalled
+        // on the 100 ms frame-latency timeout every call!
         let _ = self.ensure_framebuffer(self.sc_width, self.sc_height);
         let Some(fb) = self.framebuffer.clone() else {
-            // No framebuffer: present a blank backbuffer.
             return self.present_internal();
         };
         let color: [u8; 4] = [
@@ -1532,17 +1639,27 @@ impl D3D12Renderer {
             (rgba[2] * 255.0) as u8,
             (rgba[3] * 255.0) as u8,
         ];
-        let size = (self.sc_width * self.sc_height * 4) as usize;
-        if let Err(e) = self.ensure_upload(size) {
-            tracing::warn!(error = %e, "D3D12 clear upload buffer failed");
-            return self.present_internal();
-        }
+        let pitch = (self.sc_width * 4).next_multiple_of(256);
+        let size = (pitch * self.sc_height) as usize;
+        let offset = match self.alloc_upload(size) {
+            Ok(off) => off,
+            Err(e) => {
+                tracing::warn!(error = %e, "D3D12 clear upload buffer failed");
+                return self.present_internal();
+            }
+        };
         let Some(upload) = self.upload_buffer.clone() else {
             return self.present_internal();
         };
+        // Fill one cached CPU row and burst-copy into WC upload memory (eliminates
+        // 2M tiny 4-byte writes to uncached write-combined memory!).
+        let pixel_u32 = u32::from_ne_bytes(color);
+        let row_buf = vec![pixel_u32; (pitch / 4) as usize];
+        let row_bytes = row_buf.len() * 4;
         unsafe {
-            for chunk in std::slice::from_raw_parts_mut(self.upload_addr, size).chunks_exact_mut(4) {
-                chunk.copy_from_slice(&color);
+            let src_ptr = row_buf.as_ptr() as *const u8;
+            for r in 0..self.sc_height as usize {
+                std::ptr::copy_nonoverlapping(src_ptr, self.upload_addr.add(offset + r * row_bytes), row_bytes);
             }
             let _ = self.begin_list();
             let list = self.list.as_ref().unwrap();
@@ -1552,13 +1669,13 @@ impl D3D12Renderer {
                 Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
                     PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                        Offset: 0,
+                        Offset: offset as u64,
                         Footprint: windows::Win32::Graphics::Direct3D12::D3D12_SUBRESOURCE_FOOTPRINT {
                             Format: DXGI_FORMAT_R8G8B8A8_UNORM,
                             Width: self.sc_width,
                             Height: self.sc_height,
                             Depth: 1,
-                            RowPitch: self.sc_width * 4,
+                            RowPitch: pitch,
                         },
                     },
                 },
@@ -1568,13 +1685,9 @@ impl D3D12Renderer {
                 Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
             };
-            list.CopyTextureRegion(&dst_loc,
-                0,
-                0,
-                0,
-                &src_loc,
-                None,
-            );
+            list.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, None);
+            let _ = core::mem::ManuallyDrop::into_inner(src_loc.pResource);
+            let _ = core::mem::ManuallyDrop::into_inner(dst_loc.pResource);
             Self::transition(list, &fb, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
         }
         self.present_frame()
@@ -1597,6 +1710,8 @@ impl D3D12Renderer {
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
             };
             list.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, None);
+            let _ = core::mem::ManuallyDrop::into_inner(src_loc.pResource);
+            let _ = core::mem::ManuallyDrop::into_inner(dst_loc.pResource);
         }
     }
 
@@ -1620,7 +1735,6 @@ impl D3D12Renderer {
     /// (and on any scale failure) it is a plain crop/1:1 copy.
     pub fn present_frame(&mut self) -> WinResult<()> {
         self.wait_for_frame();
-        self.submit_and_wait()?;
         if self.framebuffer.is_none() {
             return self.present_clear([0.06, 0.09, 0.16, 1.0]);
         }
@@ -2155,21 +2269,48 @@ impl D3D12Renderer {
         if w == 0 || h == 0 {
             return None;
         }
-        let row_pitch = (w * 4) as usize;
-        let readback = Self::create_readback_texture(&self.device, w, h, row_pitch,
-        ).ok()?;
+        let tight_pitch = (w * 4) as usize;
+        let row_pitch = align_up(tight_pitch, 256);
+        let readback = Self::create_readback_texture(&self.device, w, h, row_pitch).ok()?;
         let _ = self.begin_list();
         let list = self.list.as_ref().unwrap();
         Self::transition(list, &fb, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
-        Self::copy_whole_texture(list, &fb, &readback);
+        unsafe {
+            let src_loc = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: core::mem::ManuallyDrop::new(Some(fb.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: core::mem::ManuallyDrop::new(Some(readback.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: windows::Win32::Graphics::Direct3D12::D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                            Width: w,
+                            Height: h,
+                            Depth: 1,
+                            RowPitch: row_pitch as u32,
+                        },
+                    },
+                },
+            };
+            list.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, None);
+            let _ = core::mem::ManuallyDrop::into_inner(src_loc.pResource);
+            let _ = core::mem::ManuallyDrop::into_inner(dst_loc.pResource);
+        }
         Self::transition(list, &fb, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
         self.submit_and_wait().ok()?;
         unsafe {
             let mut ptr: *mut core::ffi::c_void = std::ptr::null_mut();
             readback.Map(0, None, Some(&mut ptr)).ok()?;
-            let src = std::slice::from_raw_parts(ptr as *const u8, row_pitch * h as usize);
-            let mut out = vec![0u8; row_pitch * h as usize];
-            out.copy_from_slice(src);
+            let mut out = vec![0u8; tight_pitch * h as usize];
+            for row in 0..h as usize {
+                let src = std::slice::from_raw_parts((ptr as *const u8).add(row * row_pitch), tight_pitch);
+                out[row * tight_pitch..(row + 1) * tight_pitch].copy_from_slice(src);
+            }
             let _ = readback.Unmap(0, None);
             Some((w, h, out))
         }
@@ -2238,7 +2379,7 @@ impl D3D12Renderer {
                     Stereo: false.into(),
                     SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                     BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                    BufferCount: 2,
+                    BufferCount: 3,
                     Scaling: DXGI_SCALING_STRETCH,
                     SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                     AlphaMode: DXGI_ALPHA_MODE_UNSPECIFIED,
@@ -2314,7 +2455,7 @@ unsafe fn compile_compute_shader() -> WinResult<ID3DBlob> {
         None,
         windows::core::s!("cs_main"),
         windows::core::s!("cs_5_1"),
-        0,
+        1 << 15, // D3DCOMPILE_OPTIMIZATION_LEVEL3
         0,
         &mut code,
         Some(&mut errors),
@@ -2344,7 +2485,7 @@ unsafe fn compile_scale_kernel(kernel: ScaleKernel) -> WinResult<ID3DBlob> {
         None,
         kernel.entry(),
         windows::core::s!("cs_5_1"),
-        0,
+        1 << 15, // D3DCOMPILE_OPTIMIZATION_LEVEL3
         0,
         &mut code,
         Some(&mut errors),
@@ -2397,6 +2538,14 @@ mod shader_tests {
                 compile_scale_kernel(kernel)
                     .unwrap_or_else(|e| panic!("{}: {e}", kernel.label()));
             }
+        }
+    }
+
+    /// The FP16 WAN-enhanced NV12→RGBA compute shader compiles cleanly.
+    #[test]
+    fn nv12_cs_hlsl_compiles() {
+        unsafe {
+            compile_compute_shader().expect("NV12 compute shader failed to compile");
         }
     }
 }

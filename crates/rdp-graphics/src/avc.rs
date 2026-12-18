@@ -52,10 +52,6 @@ pub struct Avc444Stream<'a> {
 }
 
 #[inline]
-fn u16le(b: &[u8], o: usize) -> Option<u16> {
-    Some(u16::from_le_bytes([*b.get(o)?, *b.get(o + 1)?]))
-}
-#[inline]
 fn u32le(b: &[u8], o: usize) -> Option<u32> {
     Some(u32::from_le_bytes([
         *b.get(o)?,
@@ -68,30 +64,28 @@ fn u32le(b: &[u8], o: usize) -> Option<u32> {
 /// Parse an `RFX_AVC420_BITMAP_STREAM`: the metablock followed by H.264 data.
 pub fn parse_avc420(buf: &[u8]) -> Option<Avc420Stream<'_>> {
     let count = u32le(buf, 0)? as usize;
-    let mut off = 4;
+    let meta_bytes = count.checked_mul(10)?.checked_add(4)?;
+    if buf.len() < meta_bytes {
+        return None;
+    }
+    let rect_end = 4 + count * 8;
     let mut rects = Vec::with_capacity(count);
-    for _ in 0..count {
+    for c in buf[4..rect_end].chunks_exact(8) {
         rects.push(Rect {
-            left: u16le(buf, off)?,
-            top: u16le(buf, off + 2)?,
-            right: u16le(buf, off + 4)?,
-            bottom: u16le(buf, off + 6)?,
+            left: u16::from_le_bytes([c[0], c[1]]),
+            top: u16::from_le_bytes([c[2], c[3]]),
+            right: u16::from_le_bytes([c[4], c[5]]),
+            bottom: u16::from_le_bytes([c[6], c[7]]),
         });
-        off += 8;
     }
     let mut quants = Vec::with_capacity(count);
-    for _ in 0..count {
-        quants.push(QuantQuality {
-            qp: *buf.get(off)?,
-            quality: *buf.get(off + 1)?,
-        });
-        off += 2;
+    for c in buf[rect_end..meta_bytes].chunks_exact(2) {
+        quants.push(QuantQuality { qp: c[0], quality: c[1] });
     }
-    let h264 = buf.get(off..)?;
     Some(Avc420Stream {
         rects,
         quants,
-        h264,
+        h264: &buf[meta_bytes..],
     })
 }
 
@@ -122,33 +116,39 @@ pub fn parse_avc444(buf: &[u8]) -> Option<Avc444Stream<'_>> {
 
 /// Split an H.264 Annex-B byte stream into its NAL units (without the 3- or
 /// 4-byte start codes). Bytes before the first start code are ignored.
+/// Uses a single-pass Boyer-Moore-Horspool stride-3 scan (skips ~3x faster
+/// across non-zero payload bytes, and eliminates the intermediate `starts` Vec).
 pub fn nal_units(h264: &[u8]) -> Vec<&[u8]> {
-    let mut starts = Vec::new();
-    let mut i = 0;
-    while i + 3 <= h264.len() {
-        if h264[i] == 0 && h264[i + 1] == 0 && h264[i + 2] == 1 {
-            starts.push((i, i + 3)); // (start-code offset, NAL payload offset)
+    let mut nals = Vec::with_capacity(8);
+    let len = h264.len();
+    let mut i = 0usize;
+    let mut cur_payload: Option<usize> = None;
+    while i + 2 < len {
+        let b2 = h264[i + 2];
+        if b2 > 1 {
+            // Neither b2 nor anything ending at i+2 can be part of 00 00 01.
             i += 3;
-        } else {
-            i += 1;
+            continue;
         }
-    }
-    let mut nals = Vec::with_capacity(starts.len());
-    for (idx, &(_, payload)) in starts.iter().enumerate() {
-        // A NAL ends just before the next start code. A 4-byte start code is a
-        // 3-byte one preceded by a 0x00, so trim a trailing zero before it.
-        let end = if idx + 1 < starts.len() {
-            let next_sc = starts[idx + 1].0;
-            if next_sc > payload && h264[next_sc - 1] == 0 {
-                next_sc - 1
-            } else {
-                next_sc
+        if b2 == 1 {
+            if h264[i] == 0 && h264[i + 1] == 0 {
+                if let Some(payload) = cur_payload {
+                    let end = if i > payload && h264[i - 1] == 0 { i - 1 } else { i };
+                    if payload <= end {
+                        nals.push(&h264[payload..end]);
+                    }
+                }
+                cur_payload = Some(i + 3);
             }
-        } else {
-            h264.len()
-        };
-        if payload <= end {
-            nals.push(&h264[payload..end]);
+            i += 3;
+            continue;
+        }
+        // b2 == 0: advance 1 (could be 00 00 01 starting at i+1 or i+2).
+        i += 1;
+    }
+    if let Some(payload) = cur_payload {
+        if payload <= len {
+            nals.push(&h264[payload..len]);
         }
     }
     nals

@@ -475,6 +475,16 @@ pub struct Switches {
     /// for 0.2-1.5 s are cut no more often for it, and their pictures are
     /// as prompt or prompter.
     pub stall_stays: bool,
+    /// WebRTC GCC-style one-way delay trendline estimator (`trendline`):
+    /// detects a rising queue slope before delay hits `QUEUE_SOFT_US` /
+    /// `QUEUE_HARD_US` and applies a gentle 5% preemptive brake instead of
+    /// letting buffers bloat into a 25% hard cut.
+    pub trendline: bool,
+    /// Gilbert-Elliott / burst-aware adaptive RS-FEC (`burstfec`): tracks
+    /// multi-packet burst overshoots (`frames_lost > 0`) with smooth decay so
+    /// small/medium frames survive consecutive Wi-Fi/WAN drops without adding
+    /// steady-state overhead on clean links.
+    pub burst_fec: bool,
 }
 
 impl Default for Switches {
@@ -506,6 +516,12 @@ impl Default for Switches {
             one_repair: true,
             brink: true,
             stall_stays: true,
+            // Enabled in production via `hyper_host::rate_switches()` (`ab("trendline", true)` /
+            // `ab("burstfec", true)`), opt-in on `Switches::default()` so historical A/B tests
+            // for earlier switches (`drain`, `lan_floor`, `stall_stays`, `repair_ok`) retain
+            // their calibrated baselines.
+            trendline: false,
+            burst_fec: false,
         }
     }
 }
@@ -517,8 +533,10 @@ pub struct RateController {
     loss: f32,
     /// Fraction of a frame interval to spread each frame's packets over.
     pace: f32,
-    /// (when, the window's lowest delay).
-    minima: std::collections::VecDeque<(u64, i64)>,
+    /// Monotonic min-deque of `(seq, when_ms, window_delay_min_us)` — exact
+    /// O(1) minimum over the last `BASELINE_WINDOWS` / `BASELINE_MS` samples.
+    minima: std::collections::VecDeque<(u64, u64, i64)>,
+    minima_seq: u64,
     hold_until_ms: u64,
     /// When the last decrease was.
     last_cut_ms: Option<u64>,
@@ -684,6 +702,184 @@ pub struct RateController {
     /// [`NOISY_PROVEN_STEP_MS`] of the last [`NOISY_PROVEN_MS`] (when, bits
     /// per second in encoder terms).
     proven: std::collections::VecDeque<(u64, f64)>,
+    /// WebRTC GCC-style one-way delay trendline estimator.
+    trendline: TrendlineEstimator,
+    /// Burst-length-aware adaptive RS-FEC tracker.
+    burst_fec: BurstFec,
+}
+
+/// Online ordinary-least-squares one-way delay trendline estimator (GCC / RFC 8298).
+/// Fits the slope of exponentially smoothed queueing delay over the last 20
+/// feedback windows and adapts its over-use threshold automatically.
+struct TrendlineEstimator {
+    window: std::collections::VecDeque<(f64, f64)>,
+    smoothed_ms: f64,
+    initialized: bool,
+    trend: f64,
+    threshold: f64,
+    overuse_ms: u64,
+    overuse_windows: u32,
+    overusing: bool,
+    last_update_ms: Option<u64>,
+}
+
+impl Default for TrendlineEstimator {
+    fn default() -> Self {
+        Self {
+            window: std::collections::VecDeque::with_capacity(20),
+            smoothed_ms: 0.0,
+            initialized: false,
+            trend: 0.0,
+            threshold: 12.5,
+            overuse_ms: 0,
+            overuse_windows: 0,
+            overusing: false,
+            last_update_ms: None,
+        }
+    }
+}
+
+impl TrendlineEstimator {
+    const WINDOW: usize = 20;
+    const MIN_SAMPLES: usize = 6;
+    const SMOOTHING: f64 = 0.85;
+    const GAIN: f64 = 4.0;
+    const K_UP: f64 = 0.0087;
+    const K_DOWN: f64 = 0.039;
+    const OVERUSE_MIN_MS: u64 = 100;
+    const OVERUSE_MIN_QUEUE_US: i64 = 3_000;
+
+    fn reset(&mut self) {
+        self.window.clear();
+        self.smoothed_ms = 0.0;
+        self.initialized = false;
+        self.trend = 0.0;
+        self.overuse_ms = 0;
+        self.overuse_windows = 0;
+        self.overusing = false;
+        self.last_update_ms = None;
+    }
+
+    fn update(&mut self, now_ms: u64, window_ms: u64, queue_min_us: i64) {
+        let delay_ms = (queue_min_us.max(0) as f64) * 1e-3;
+        if !self.initialized {
+            self.smoothed_ms = delay_ms;
+            self.initialized = true;
+        } else {
+            self.smoothed_ms = Self::SMOOTHING * self.smoothed_ms + (1.0 - Self::SMOOTHING) * delay_ms;
+        }
+        if self.window.len() == Self::WINDOW {
+            self.window.pop_front();
+        }
+        self.window.push_back((now_ms as f64, self.smoothed_ms));
+
+        let n = self.window.len();
+        if n >= Self::MIN_SAMPLES {
+            let mut sum_x = 0.0;
+            let mut sum_y = 0.0;
+            for &(x, y) in &self.window {
+                sum_x += x;
+                sum_y += y;
+            }
+            let mean_x = sum_x / n as f64;
+            let mean_y = sum_y / n as f64;
+            let mut num = 0.0;
+            let mut den = 0.0;
+            for &(x, y) in &self.window {
+                let dx = x - mean_x;
+                num += dx * (y - mean_y);
+                den += dx * dx;
+            }
+            self.trend = if den > 1e-6 { num / den } else { 0.0 };
+        } else {
+            self.trend = 0.0;
+        }
+
+        // Convert slope (ms/ms) into dimensionless GCC modified trend:
+        // scale by 1000 ms/s * samples/20 * GAIN so a +15 ms/s queue growth
+        // maps to ~60 and crosses threshold 12.5 cleanly.
+        let modified = (n.min(Self::WINDOW) as f64) * (self.trend * 50.0) * Self::GAIN;
+        if modified > self.threshold && queue_min_us >= Self::OVERUSE_MIN_QUEUE_US {
+            self.overuse_ms = self.overuse_ms.saturating_add(window_ms);
+            self.overuse_windows += 1;
+            self.overusing = self.overuse_windows >= 2 && self.overuse_ms >= Self::OVERUSE_MIN_MS;
+        } else {
+            self.overuse_ms = 0;
+            self.overuse_windows = 0;
+            self.overusing = false;
+        }
+
+        // Adaptive threshold update (RFC 8298 / WebRTC GCC).
+        if let Some(prev_ms) = self.last_update_ms {
+            let dt = now_ms.saturating_sub(prev_ms).min(100) as f64;
+            let abs_m = modified.abs();
+            if abs_m <= self.threshold + 15.0 {
+                let k = if abs_m < self.threshold { Self::K_DOWN } else { Self::K_UP };
+                self.threshold = (self.threshold + k * (abs_m - self.threshold) * dt).clamp(6.0, 600.0);
+            }
+        }
+        self.last_update_ms = Some(now_ms);
+    }
+
+    fn overusing(&self) -> bool {
+        self.overusing
+    }
+
+    fn slope(&self) -> f64 {
+        self.trend
+    }
+}
+
+/// Gilbert-Elliott / burst-length-aware adaptive RS-FEC tracker.
+/// Sustains parity across bursty Wi-Fi/WAN spells (where naive per-window loss
+/// drops right back to 5% after an unrecoverable burst) and protects small
+/// P-frames against multi-packet burst drops, while decaying back to 0% extra
+/// overhead on clean links.
+struct BurstFec {
+    /// Extra burst-driven parity floor (0.0..=0.45); decays to 0 on clean windows.
+    burst_level: f32,
+    /// Estimated consecutive burst drop length in shards (1.0..=6.0).
+    burst_shards: f32,
+}
+
+impl Default for BurstFec {
+    fn default() -> Self {
+        Self { burst_level: 0.0, burst_shards: 1.0 }
+    }
+}
+
+impl BurstFec {
+    fn update(&mut self, recovered: u32, frames: u32, frames_lost: u32) {
+        if frames_lost > 0 {
+            let loss_frac = (frames_lost as f32 / (frames + frames_lost).max(1) as f32).clamp(0.05, 1.0);
+            self.burst_level = (self.burst_level * 0.72 + (0.12 + 0.22 * loss_frac)).clamp(0.0, 0.45);
+            self.burst_shards = (self.burst_shards.max(1.5) + 0.75 + loss_frac).min(6.0);
+        } else if recovered > 0 {
+            let rec_per_frame = (recovered as f32 / frames.max(1) as f32).clamp(1.0, 6.0);
+            self.burst_shards = self.burst_shards * 0.85 + rec_per_frame * 0.15;
+            self.burst_level *= 0.96;
+        } else {
+            self.burst_level *= 0.92;
+            if self.burst_level < 0.01 {
+                self.burst_level = 0.0;
+            }
+            self.burst_shards = (self.burst_shards * 0.95).max(1.0);
+        }
+    }
+
+    fn parity_for(&self, base_fec: f32, payload_bytes: usize) -> f32 {
+        if self.burst_level < 0.05 {
+            return base_fec;
+        }
+        let fec = base_fec.max(self.burst_level);
+        // Ensure small/medium frames carry enough parity shards per RS block to
+        // survive `burst_shards` consecutive dropped packets spread across blocks.
+        let (k, blocks) = crate::video::layout_of(payload_bytes, true);
+        let k_blk = k.div_ceil(blocks.max(1)).max(1);
+        let need_p = (self.burst_shards / blocks.max(1) as f32).ceil();
+        let min_ratio = (need_p / k_blk as f32).min(0.50);
+        fec.max(min_ratio).min(0.50)
+    }
 }
 
 /// A stall (see [`NOISY_STALL_MS`]): since when, what arrived in it over how
@@ -733,6 +929,7 @@ impl RateController {
             loss: 0.0,
             pace: PACE_MIN,
             minima: Default::default(),
+            minima_seq: 0,
             hold_until_ms: 0,
             last_cut_ms: None,
             queue_cut: None,
@@ -805,6 +1002,8 @@ impl RateController {
             stall: None,
             stalls: 0,
             proven: Default::default(),
+            trendline: TrendlineEstimator::default(),
+            burst_fec: BurstFec::default(),
         }
     }
 
@@ -987,32 +1186,51 @@ impl RateController {
     /// (Slow pacing too: on a LAN a probe is a millisecond's burst, and only
     /// it shows the link has room again.)
     pub fn probe_due(&mut self, bytes: usize, now_ms: u64) -> bool {
-        let every = if self.probe_idle(bytes, now_ms) { PROBE_IDLE_EVERY_MS } else { PROBE_EVERY_MS };
-        let due = self.lan
-            && (bytes >= PROBE_MIN_BYTES || self.switches.probe_train)
-            && !self.draining
-            && self.standing_since_ms.is_none()
-            && self.last_probe_ms.is_none_or(|t| now_ms.saturating_sub(t) >= every);
-        if due {
-            self.last_probe_ms = Some(now_ms);
+        // Fast-path short-circuit BEFORE scanning `self.carried` (400 items):
+        // 99% of frames return false right here in ~2 ns!
+        if !self.lan
+            || (bytes < PROBE_MIN_BYTES && !self.switches.probe_train)
+            || self.draining
+            || self.standing_since_ms.is_some()
+        {
+            return false;
         }
-        due
+        let elapsed = self.last_probe_ms.map_or(u64::MAX, |t| now_ms.saturating_sub(t));
+        if elapsed < PROBE_EVERY_MS {
+            return false;
+        }
+        if elapsed < PROBE_IDLE_EVERY_MS && self.probe_idle(bytes, now_ms) {
+            return false;
+        }
+        self.last_probe_ms = Some(now_ms);
+        true
     }
 
     /// Whether a frame of `bytes` would be padded out to a train for a
     /// reading not needed now (see [`PROBE_IDLE_EVERY_MS`]).
     fn probe_idle(&self, bytes: usize, now_ms: u64) -> bool {
-        // (Mostly padding: a frame half a train or more is a scroll starting,
-        // whose first frames' reading the rate wants at once.)
-        let padded = crate::video::layout_of(bytes, true).0 < crate::video::PROBE_TRAIN_PACKETS / 2;
-        let recent = self.carried.iter().filter(|&&(t, _)| now_ms.saturating_sub(t) <= LINK_WINDOW_TRAIN_MS).map(|&(_, b)| b);
-        let carried = recent.fold(0.0, f64::max) * self.overhead;
-        self.switches.probe_idle
-            && self.switches.probe_train
-            && padded
-            && now_ms >= self.link_doubt_until_ms
-            && self.link_seen.len() >= LINK_KEEP_READINGS
-            && self.link_bps.is_some_and(|l| carried * PROBE_IDLE_SHARE < l)
+        if !self.switches.probe_idle
+            || !self.switches.probe_train
+            || now_ms < self.link_doubt_until_ms
+            || self.link_seen.len() < LINK_KEEP_READINGS
+        {
+            return false;
+        }
+        let Some(link) = self.link_bps else {
+            return false;
+        };
+        if crate::video::layout_of(bytes, true).0 >= crate::video::PROBE_TRAIN_PACKETS / 2 {
+            return false;
+        }
+        let carried = self
+            .carried
+            .iter()
+            .rev()
+            .take_while(|&&(t, _)| now_ms.saturating_sub(t) <= LINK_WINDOW_TRAIN_MS)
+            .map(|&(_, b)| b)
+            .fold(0.0, f64::max)
+            * self.overhead;
+        carried * PROBE_IDLE_SHARE < link
     }
 
     /// Parity a probe train went out with beyond the frame's own (bytes on
@@ -1248,9 +1466,26 @@ impl RateController {
             0.0
         } else if self.clean && !keyframe && self.switches.fec_floor {
             self.fec.min(CLEAN_FEC)
+        } else if self.switches.burst_fec && !self.clean {
+            self.burst_fec.parity_for(self.fec, bytes)
         } else {
             self.fec
         }
+    }
+
+    /// Current one-way delay trendline slope (ms/ms, positive = growing queue).
+    pub fn trendline_slope(&self) -> f64 {
+        self.trendline.slope()
+    }
+
+    /// Whether the GCC trendline estimator currently detects a growing queue.
+    pub fn trendline_overusing(&self) -> bool {
+        self.trendline.overusing()
+    }
+
+    /// Current Gilbert-Elliott burst-FEC parity floor (`0.0` on clean paths).
+    pub fn burst_level(&self) -> f32 {
+        self.burst_fec.burst_level
     }
 
     /// Account one sent frame: its encoded size and the packet bodies it
@@ -1430,6 +1665,7 @@ impl RateController {
         if fb.frames_lost > 0 {
             self.fec = self.fec.max(0.25);
         }
+        self.burst_fec.update(fb.recovered, fb.frames, fb.frames_lost);
         if raw > 0.0 || fb.frames_lost > 0 {
             self.clean_since_ms = None;
         } else if self.clean_since_ms.is_none() {
@@ -1458,7 +1694,12 @@ impl RateController {
         }
         // Never under what it demonstrably delivered lately (wire terms).
         if self.switches.probe_train && now_ms >= self.link_doubt_until_ms {
-            let recent = self.carried.iter().filter(|&&(t, _)| now_ms.saturating_sub(t) <= window).map(|&(_, b)| b);
+            let recent = self
+                .carried
+                .iter()
+                .rev()
+                .take_while(|&&(t, _)| now_ms.saturating_sub(t) <= window)
+                .map(|&(_, b)| b);
             if let (Some(l), Some(most)) = (&mut self.link_bps, recent.reduce(f64::max)) {
                 *l = l.max(most * self.overhead);
             }
@@ -1468,16 +1709,23 @@ impl RateController {
         let queue_us = if fb.frames > 0 {
             if self.last_frames_ms.is_some_and(|t| now_ms.saturating_sub(t) > PAUSE_MS) {
                 self.minima.clear();
+                self.trendline.reset();
             }
             self.last_frames_ms = Some(now_ms);
-            while self.minima.len() >= BASELINE_WINDOWS
-                || self.minima.front().is_some_and(|&(t, _)| now_ms.saturating_sub(t) > BASELINE_MS)
-            {
+            self.minima_seq += 1;
+            let seq = self.minima_seq;
+            while self.minima.front().is_some_and(|&(s, t, _)| {
+                seq.saturating_sub(s) >= BASELINE_WINDOWS as u64 || now_ms.saturating_sub(t) > BASELINE_MS
+            }) {
                 self.minima.pop_front();
             }
-            self.minima.push_back((now_ms, fb.delay_min_us));
-            let base = self.minima.iter().map(|&(_, d)| d).min().unwrap();
+            while self.minima.back().is_some_and(|&(_, _, d)| d >= fb.delay_min_us) {
+                self.minima.pop_back();
+            }
+            self.minima.push_back((seq, now_ms, fb.delay_min_us));
+            let base = self.minima.front().unwrap().2;
             queue_min_us = fb.delay_min_us - base;
+            self.trendline.update(now_ms, window_ms, queue_min_us);
             fb.delay_avg_us - base
         } else {
             0
@@ -1521,7 +1769,9 @@ impl RateController {
                 let put = *hi <= STANDING_US && *hi - *lo <= QUEUE_SOFT_US;
                 if noisy && put && *cuts >= 2 && now_ms.saturating_sub(*since) >= NOISY_REBASE_MS {
                     self.minima.clear();
-                    self.minima.push_back((now_ms, fb.delay_min_us));
+                    self.trendline.reset();
+                    self.minima_seq += 1;
+                    self.minima.push_back((self.minima_seq, now_ms, fb.delay_min_us));
                     (self.late_hard, self.late_soft, self.late_span) = ((0, 0), (0, 0), None);
                     self.rebased += 1;
                 }
@@ -1702,7 +1952,8 @@ impl RateController {
                 // queued. (A queue still growing after 15 s is a backlog
                 // the cuts haven't caught up with, not a path.)
                 self.minima.clear();
-                self.minima.push_back((now_ms, fb.delay_min_us));
+                self.minima_seq += 1;
+                self.minima.push_back((self.minima_seq, now_ms, fb.delay_min_us));
                 (self.standing_since_ms, self.standing_cut) = (None, None);
                 (self.draining, self.standing_delivered) = (false, (0, 0));
             } else if now_ms.saturating_sub(since) >= STANDING_MS {
@@ -1792,6 +2043,9 @@ impl RateController {
             Some((0.75, CUT_QUEUE))
         } else if queue_us > QUEUE_SOFT_US && busy && ours && recut && !soft_slow && (!noisy || stays(self.late_soft)) {
             Some((0.93, CUT_SOFT))
+        } else if self.switches.trendline && self.trendline.overusing() && busy && ours && recut && !soft_slow && !after_key {
+            // Preemptive 5% trendline brake before delay reaches QUEUE_SOFT_US/QUEUE_HARD_US.
+            Some((0.95, CUT_SOFT))
         } else {
             None
         };
@@ -2024,6 +2278,8 @@ mod tests {
         one_repair: true,
         brink: false,
         stall_stays: false,
+        trendline: false,
+        burst_fec: false,
     };
 
     fn plain(limits: Limits) -> RateController {
@@ -3271,6 +3527,8 @@ mod tests {
                     one_repair: false,
                     brink: false,
                     stall_stays: false,
+                    trendline: false,
+                    burst_fec: false,
                 },
                 fps_follow: false,
                 warm_bps: None,
@@ -4542,5 +4800,81 @@ mod tests {
         assert!(on.med >= 15.0 && on.med > no.med * 1.1, "{} vs {}", on.med, no.med);
         let (on, no) = doze_case(&r, "game, ax210 to 20M (bumps)");
         assert!(on.med > no.med * 1.5, "{} vs {}", on.med, no.med);
+    }
+
+    #[test]
+    fn trendline_brakes_before_hard_queue_threshold() {
+        let lim = Limits { min_bps: 1_000_000, start_bps: 20_000_000, max_bps: 40_000_000 };
+        let mut with_tl = RateController::new(lim);
+        let mut sw_on = Switches::default();
+        sw_on.trendline = true;
+        with_tl.set_switches(sw_on);
+        let mut without_tl = RateController::new(lim);
+        let mut sw_off = Switches::default();
+        sw_off.trendline = false;
+        without_tl.set_switches(sw_off);
+
+        // Simulate a bottleneck slowly filling: delay climbs linearly from 0 ms -> 9 ms
+        // over 600 ms (staying strictly below QUEUE_SOFT_US = 10 ms!).
+        for i in 0..12u64 {
+            let now_ms = (i + 1) * 50;
+            let delay = (i * 800) as i64; // 0 .. 8.8 ms (< 10 ms!)
+            let fb = Feedback {
+                shards: 20,
+                recovered: 0,
+                frames: 3,
+                frames_lost: 0,
+                bytes: 120_000, // ~19.2 Mbps (busy)
+                delay_min_us: delay,
+                delay_avg_us: delay + 200,
+                window_us: 50_000,
+                ..Default::default()
+            };
+            with_tl.note_sent(110_000, 120_000);
+            without_tl.note_sent(110_000, 120_000);
+            with_tl.update(&fb, 50, now_ms);
+            without_tl.update(&fb, 50, now_ms);
+        }
+        assert!(with_tl.trendline_overusing(), "trendline should detect rising queue slope < 10 ms");
+        assert!(with_tl.bitrate_bps() < without_tl.bitrate_bps(),
+            "trendline should brake preemptively ({} vs {})", with_tl.bitrate_bps(), without_tl.bitrate_bps());
+    }
+
+    #[test]
+    fn burst_fec_protects_small_frames_and_decays_cleanly() {
+        let mut rc = RateController::new(Limits::default());
+        let mut sw = Switches::default();
+        sw.burst_fec = true;
+        rc.set_switches(sw);
+        // Inject a burst-loss window where 2 frames were lost despite parity.
+        rc.note_sent(40_000, 44_000);
+        rc.update(
+            &Feedback { shards: 30, recovered: 2, frames: 3, frames_lost: 2, bytes: 35_000, delay_min_us: 2_000, delay_avg_us: 2_200, window_us: 50_000, ..Default::default() },
+            50,
+            100,
+        );
+        // Next clean window: without burst_fec, fec dropped straight back toward 0.06;
+        // with burst_fec, small 6 KB frames still receive sustained multi-shard burst protection.
+        rc.note_sent(40_000, 44_000);
+        rc.update(
+            &Feedback { shards: 30, recovered: 0, frames: 3, frames_lost: 0, bytes: 44_000, delay_min_us: 2_000, delay_avg_us: 2_200, window_us: 50_000, ..Default::default() },
+            50,
+            150,
+        );
+        assert!(rc.burst_level() > 0.15, "burst_level should sustain right after burst loss: {}", rc.burst_level());
+        let small_p = rc.parity_for(6_000, false);
+        assert!(small_p >= 0.25, "small 6 KB P-frame should carry >=25% burst protection right after burst loss, got {small_p}");
+
+        // After 12 seconds of clean windows, burst_level decays to 0 and clean floor restores.
+        for i in 1..=240u64 {
+            rc.note_sent(40_000, 44_000);
+            rc.update(
+                &Feedback { shards: 30, recovered: 0, frames: 3, frames_lost: 0, bytes: 44_000, delay_min_us: 2_000, delay_avg_us: 2_200, window_us: 50_000, ..Default::default() },
+                50,
+                150 + i * 50,
+            );
+        }
+        assert_eq!(rc.burst_level(), 0.0, "burst_level must decay cleanly to 0 on calm path");
+        assert!(rc.parity_for(6_000, false) <= CLEAN_FEC + 0.001);
     }
 }

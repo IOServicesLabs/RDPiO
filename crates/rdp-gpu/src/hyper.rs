@@ -982,6 +982,12 @@ impl Converter {
         vcontext.VideoProcessorSetStreamFrameFormat(&processor, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
         // Turn off any driver "enhancements" — they cost time and alter pixels.
         vcontext.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
+        // Set immutable source/dest/target rects once here rather than on every frame's blit().
+        let src = RECT { left: 0, top: 0, right: surface.0 as i32, bottom: surface.1 as i32 };
+        let dst = RECT { left: 0, top: 0, right: stream.0 as i32, bottom: stream.1 as i32 };
+        vcontext.VideoProcessorSetStreamSourceRect(&processor, 0, true, Some(&src));
+        vcontext.VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&dst));
+        vcontext.VideoProcessorSetOutputTargetRect(&processor, true, Some(&dst));
         if let Some(turn) = vp_rotation(rotation) {
             let mut caps = D3D11_VIDEO_PROCESSOR_CAPS::default();
             enumerator.GetVideoProcessorCaps(&mut caps)?;
@@ -1058,14 +1064,7 @@ impl Converter {
     }
 
     /// Run the video processor from `view` into ring slot `i`.
-    unsafe fn blit(&self, view: &ID3D11VideoProcessorInputView, i: usize, surface: (u32, u32), stream: (u32, u32)) -> WinResult<()> {
-        // The source rectangle is in the surface's own (unrotated) pixels, the
-        // destination in the upright output's.
-        let src = RECT { left: 0, top: 0, right: surface.0 as i32, bottom: surface.1 as i32 };
-        let dst = RECT { left: 0, top: 0, right: stream.0 as i32, bottom: stream.1 as i32 };
-        self.vcontext.VideoProcessorSetStreamSourceRect(&self.processor, 0, true, Some(&src));
-        self.vcontext.VideoProcessorSetStreamDestRect(&self.processor, 0, true, Some(&dst));
-        self.vcontext.VideoProcessorSetOutputTargetRect(&self.processor, true, Some(&dst));
+    unsafe fn blit(&self, view: &ID3D11VideoProcessorInputView, i: usize, _surface: (u32, u32), _stream: (u32, u32)) -> WinResult<()> {
         let input = D3D11_VIDEO_PROCESSOR_STREAM {
             Enable: true.into(),
             OutputIndex: 0,
@@ -2049,6 +2048,9 @@ struct Nvenc {
     /// encodes (see [`HwEncoder::set_encoded_fps`]).
     pixels: u64,
     encoded_fps: u32,
+    /// Per-block ROI / cursor-foveated QP delta map (zero allocs per frame).
+    qp_map: nvenc::QpMap,
+    qp_map_enabled: bool,
 }
 
 /// NVENC's preset: P1, the fastest. Measured on a screen of new office text
@@ -2124,38 +2126,70 @@ impl HwEncoder {
         video_codec: crate::h264::Codec,
         tuning: Tuning,
     ) -> WinResult<Self> {
+        Self::new_tuned_with_link(device, adapter_luid, width, height, fps, bitrate, rgb, video_codec, tuning, LinkTuning::default())
+    }
+
+    /// [`new_tuned`](Self::new_tuned) with explicit [`LinkTuning`] (e.g. to open
+    /// NVENC with gradual intra-refresh enabled from frame 0).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_tuned_with_link(
+        device: &ID3D11Device,
+        adapter_luid: Option<i64>,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate: u32,
+        rgb: bool,
+        video_codec: crate::h264::Codec,
+        tuning: Tuning,
+        link: LinkTuning,
+    ) -> WinResult<Self> {
         // AV1 always goes to NVENC directly where it opens: the Media
         // Foundation route has no quality setting for it to win on.
         let av1 = video_codec == crate::h264::Codec::Av1;
-        // (Not on another vendor's GPU — the integrated one, on battery — where
-        // NVENC can only fail, and loading NVIDIA's runtime there is no help.)
-        if (av1 || tuning.quality < MF_QUALITY) && std::env::var("RDPIO_NVENC").map_or(true, |v| v != "0") && battery::may_be_nvidia(device) {
-            // Opened with the default link tuning (the host changes it with
-            // set_link_tuning): the preset following the starting bitrate,
-            // the largest frame capped, a gradual refresh available.
-            let link = LinkTuning::default();
+        // Route both game and office modes through direct NVENC on NVIDIA GPUs:
+        // office uses LOW_LATENCY + quarter-res 2-pass + Spatial AQ (matching MF
+        // text PSNR while avoiding MF's 94 ms open / 30 ms bitrate-rebuild stalls).
+        let quality_mode = !av1 && tuning.quality >= MF_QUALITY;
+        if std::env::var("RDPIO_NVENC").map_or(true, |v| v != "0") && battery::may_be_nvidia(device) {
             let fast_preset = nvenc_preset();
-            let preset = preset_for(bitrate, fast_preset, fast_preset);
-            // AV1 keeps long-term references only through API 13.0 (a driver
-            // from 570); without them its losses take a keyframe.
+            let preset = if link.preset_follow { preset_for(bitrate, fast_preset, fast_preset) } else { fast_preset };
             let slots = ltr_slots();
             let pixels = width as u64 * height as u64;
             let vbv = frame_cap_for(bitrate, fps, tuning.buffer_frames, link, pixels, fps);
-            let opts = |intra_refresh| nvenc::Options { preset, ltr_frames: slots, argb: rgb, intra_refresh };
-            // A gradual refresh if the driver takes one beside the references;
-            // else without (losses then take a keyframe or a reference).
-            // (RDPIO_NVENC_REFRESH=n: n pictures a refresh; 0: none.)
-            let refresh = std::env::var("RDPIO_NVENC_REFRESH").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(REFRESH_FRAMES);
-            let opened = nvenc::Session::open(device, video_codec, (width, height), fps, bitrate, vbv, opts(refresh)).or_else(|e| {
-                tracing::info!(reason = %e, "NVENC: no gradual refresh here");
-                nvenc::Session::open(device, video_codec, (width, height), fps, bitrate, vbv, opts(0))
-            });
+            let opts = |intra_refresh, qp_map| nvenc::Options { preset, ltr_frames: slots, argb: rgb, intra_refresh, quality_mode, qp_map };
+            // Only open with intra_refresh when enabled (otherwise avoids engine split-encode
+            // restrictions and failed-open retries).
+            let refresh = std::env::var("RDPIO_NVENC_REFRESH")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(if link.intra_refresh { REFRESH_FRAMES } else { 0 });
+            let want_qp_map = std::env::var("RDPIO_NVENC_QPMAP").map_or(true, |v| v.trim() != "0");
+            let mut qp_map_enabled = want_qp_map;
+            let opened = if refresh > 0 {
+                nvenc::Session::open(device, video_codec, (width, height), fps, bitrate, vbv, opts(refresh, want_qp_map))
+                    .or_else(|e| {
+                        tracing::info!(reason = %e, "NVENC: retrying without gradual refresh");
+                        nvenc::Session::open(device, video_codec, (width, height), fps, bitrate, vbv, opts(0, want_qp_map))
+                    })
+                    .or_else(|e| {
+                        qp_map_enabled = false;
+                        tracing::info!(reason = %e, "NVENC: retrying without QP delta map");
+                        nvenc::Session::open(device, video_codec, (width, height), fps, bitrate, vbv, opts(0, false))
+                    })
+            } else {
+                nvenc::Session::open(device, video_codec, (width, height), fps, bitrate, vbv, opts(0, want_qp_map)).or_else(|e| {
+                    qp_map_enabled = false;
+                    tracing::info!(reason = %e, "NVENC: retrying without QP delta map");
+                    nvenc::Session::open(device, video_codec, (width, height), fps, bitrate, vbv, opts(0, false))
+                })
+            };
             match opened {
                 Ok(session) => {
                     let ltr = session.keeps_ltr(video_codec, slots);
                     let name = format!("NVIDIA NVENC {} (direct, P{fast_preset})", video_codec.name().to_uppercase());
                     tracing::info!(encoder = %name, width, height, fps, bitrate, rgb_input = rgb, ltr, preset, vbv_bytes = vbv,
-                        intra_refresh = session.intra_refresh(), api = session.api(), "hardware encoder ready");
+                        intra_refresh = session.intra_refresh(), qp_map = qp_map_enabled, api = session.api(), "hardware encoder ready");
                     return Ok(Self {
                         inner: Inner::Nv(Nvenc {
                             session: Some(session),
@@ -2172,6 +2206,8 @@ impl HwEncoder {
                             last_key_bytes: 0,
                             pixels,
                             encoded_fps: fps.max(1),
+                            qp_map: nvenc::QpMap::new(video_codec, width, height),
+                            qp_map_enabled,
                         }),
                         name,
                         bitrate,
@@ -2371,6 +2407,36 @@ impl HwEncoder {
         }
     }
 
+    /// Set per-block ROI / cursor-foveated QP delta map for subsequent NVENC frames.
+    /// `roi_delta` < 0 sharpens active/text/cursor regions; `bg_delta` > 0 saves bits
+    /// on peripheral/static background so overall bitrate stays on target.
+    pub fn set_roi(&mut self, rects: &[(u32, u32, u32, u32)], cursor: Option<(u32, u32)>, roi_delta: i8, bg_delta: i8) {
+        if let Inner::Nv(nv) = &mut self.inner {
+            if nv.qp_map_enabled {
+                nv.qp_map.set_roi(rects, cursor, roi_delta, bg_delta);
+            }
+        }
+    }
+
+    /// Clear any active ROI QP delta map (uniform rate-control QP).
+    pub fn clear_roi(&mut self) {
+        if let Inner::Nv(nv) = &mut self.inner {
+            nv.qp_map.clear();
+        }
+    }
+
+    /// Trigger a gradual intra-refresh wave on the next picture (when the NVENC
+    /// session was opened with intra-refresh enabled); returns whether triggered.
+    pub fn request_intra_refresh(&mut self) -> bool {
+        if let Inner::Nv(nv) = &mut self.inner {
+            if nv.session.as_ref().is_some_and(|s| s.intra_refresh() > 0) && !nv.force_key {
+                nv.next.refresh = true;
+                return true;
+            }
+        }
+        false
+    }
+
     /// Encode one picture; see [`MfEncoder::encode`]. NVENC hands back each
     /// picture's access unit before returning, so nothing is ever held.
     pub fn encode(&mut self, texture: &ID3D11Texture2D) -> WinResult<Option<Encoded>> {
@@ -2382,7 +2448,8 @@ impl HwEncoder {
                 };
                 let pic = nvenc::Picture { keyframe: nv.force_key, ..nv.next };
                 let input = nv.frames_in;
-                let (data, keyframe, _) = s.encode(texture, pic, input).map_err(|e| Error::new(E_FAIL, e))?;
+                let qp_slice = if nv.qp_map_enabled { nv.qp_map.active_slice() } else { None };
+                let (data, keyframe, _) = s.encode_with_qp(texture, pic, input, qp_slice).map_err(|e| Error::new(E_FAIL, e))?;
                 if keyframe {
                     nv.last_key_bytes = data.len();
                 }
@@ -2715,7 +2782,7 @@ fn nvenc_opens(codec: crate::h264::Codec) -> bool {
         )
     };
     let Some(device) = made.ok().and(device) else { return false };
-    let opts = nvenc::Options { preset: 1, ltr_frames: 0, argb: false, intra_refresh: 0 };
+    let opts = nvenc::Options { preset: 1, ltr_frames: 0, argb: false, intra_refresh: 0, quality_mode: false, qp_map: false };
     match nvenc::Session::open(&device, codec, (640, 360), 60, 2_000_000, 100_000, opts) {
         Ok(_) => true,
         Err(e) => {

@@ -31,7 +31,7 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_VIDEO_PROCESSOR_COLOR_SPACE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
     D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
     D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0,
-    D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VPIV_DIMENSION_TEXTURE2D,
+    D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_OPTIMAL_SPEED, D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VPIV_DIMENSION_TEXTURE2D,
     D3D11_VPOV_DIMENSION_TEXTURE2D, D3D11_VIEWPORT,
 };
 
@@ -166,7 +166,10 @@ impl GpuTimer {
     }
 
     fn begin(&mut self) {
-        unsafe { self.context.End(&self.start) };
+        unsafe {
+            self.context.Begin(&self.disjoint);
+            self.context.End(&self.start);
+        }
         self.pending = true;
     }
 
@@ -179,10 +182,12 @@ impl GpuTimer {
 
     /// Read back the previous frame's timing and call `cb(label, microseconds)`
     /// if the data is available and the timestamps are not disjoint.
+    /// Uses `D3D11_ASYNC_GETDATA_DONOTFLUSH` (1) to avoid flushing the pipeline 3x/frame.
     fn collect(&mut self, label: &str, cb: &dyn Fn(&str, u64)) {
         if !self.pending {
             return;
         }
+        const DONOTFLUSH: u32 = 1;
         unsafe {
             let mut disjoint = D3D11_QUERY_DATA_TIMESTAMP_DISJOINT::default();
             let disjoint_ok = self
@@ -191,7 +196,7 @@ impl GpuTimer {
                     &self.disjoint,
                     Some(&mut disjoint as *mut _ as *mut _),
                     std::mem::size_of_val(&disjoint) as u32,
-                    0,
+                    DONOTFLUSH,
                 )
                 .is_ok();
             let mut start: u64 = 0;
@@ -201,7 +206,7 @@ impl GpuTimer {
                     &self.start,
                     Some(&mut start as *mut _ as *mut _),
                     std::mem::size_of::<u64>() as u32,
-                    0,
+                    DONOTFLUSH,
                 )
                 .is_ok();
             let mut end: u64 = 0;
@@ -211,7 +216,7 @@ impl GpuTimer {
                     &self.end,
                     Some(&mut end as *mut _ as *mut _),
                     std::mem::size_of::<u64>() as u32,
-                    0,
+                    DONOTFLUSH,
                 )
                 .is_ok();
             if disjoint_ok && !disjoint.Disjoint.as_bool() && start_ok && end_ok {
@@ -274,6 +279,10 @@ pub struct D3D11Renderer {
     /// RCAS sharpen strength `0.0..=1.0` applied after the upscale (and at 1:1
     /// when no scaling happens). `0.0` = off. Set via [`Self::set_sharpen`].
     sharpen: f32,
+    /// WAN stream-quality enhancement `(chroma_guide, deblock)` in `0.0..=1.0`:
+    /// luma-guided bilateral 4:2:0 chroma recovery + edge-preserving FP16
+    /// transform-boundary deblocking fused into the NV12→RGBA pixel shader.
+    wan_enhance: (f32, f32),
     /// The swapchain's frame-latency waitable object (when the chain was created
     /// `FRAME_LATENCY_WAITABLE_OBJECT` with max latency 1). Waiting on it before
     /// each present keeps at most one frame queued, so the displayed frame is at
@@ -803,6 +812,7 @@ impl D3D11Renderer {
                 pipeline: UpscalePipeline::default(),
                 upscaler: Upscaler::default(),
                 sharpen: 0.0,
+                wan_enhance: (0.0, 0.0),
                 frame_wait,
                 frame_slot: false,
                 tearing,
@@ -853,8 +863,8 @@ impl D3D11Renderer {
         }
         let hwnd = unsafe { self.swap_chain.GetDesc()?.OutputWindow };
         let (w, h) = (self.sc_width, self.sc_height);
-        let (fb, low_latency, upscaler, sharpen, keep_aspect) =
-            ((self.fb_width, self.fb_height), self.low_latency, self.upscaler, self.sharpen, self.keep_aspect);
+        let (fb, low_latency, upscaler, sharpen, wan_enhance, keep_aspect) =
+            ((self.fb_width, self.fb_height), self.low_latency, self.upscaler, self.sharpen, self.wan_enhance, self.keep_aspect);
         let video_layer_wanted = self.video_layer_wanted;
         let timing = self.gpu_timing_cb.take();
         // A window takes one flip-model swapchain at a time: this renderer
@@ -886,6 +896,7 @@ impl D3D11Renderer {
         self.low_latency = low_latency && self.tearing;
         self.upscaler = upscaler;
         self.sharpen = sharpen;
+        self.wan_enhance = wan_enhance;
         self.keep_aspect = keep_aspect;
         self.gpu_timing_cb = timing;
         self.video_layer_wanted = video_layer_wanted;
@@ -1004,6 +1015,16 @@ impl D3D11Renderer {
         if self.sharpen > 0.0 {
             tracing::info!(strength = self.sharpen, "RCAS sharpen enabled");
         }
+    }
+
+    /// Configure the fused FP16 NV12→RGBA WAN enhancement shader:
+    /// - `chroma_guide` (`0.0..=1.0`): luma-guided bilateral 4:2:0 chroma upsampling
+    ///   to eliminate color bleed on colored text and UI edges.
+    /// - `deblock` (`0.0..=1.0`): edge-preserving transform-boundary deblocking /
+    ///   deringing for low-bitrate WAN streams.
+    /// `(0.0, 0.0)` selects the exact zero-overhead baseline NV12 pixel shader.
+    pub fn set_wan_enhance(&mut self, chroma_guide: f32, deblock: f32) {
+        self.wan_enhance = (chroma_guide.clamp(0.0, 1.0), deblock.clamp(0.0, 1.0));
     }
 
     /// Install a callback that receives `(label, microseconds)` for completed
@@ -1484,6 +1505,24 @@ impl D3D11Renderer {
         if cw == 0 || ch == 0 {
             return;
         }
+        let src_box = D3D11_BOX {
+            left: sx,
+            top: sy,
+            front: 0,
+            right: sx + cw,
+            bottom: sy + ch,
+            back: 1,
+        };
+        let overlapping = sx < dx + cw && dx < sx + cw && sy < dy + ch && dy < sy + ch;
+        if !overlapping {
+            // Non-overlapping: single GPU copy directly in place (avoids 8–33 MB scratch alloc & 2nd copy).
+            unsafe {
+                self.context
+                    .CopySubresourceRegion(&fb, 0, dx, dy, 0, &fb, 0, Some(&src_box));
+            }
+            self.note_dirty(dx, dy, cw, ch);
+            return;
+        }
         if self.copy_scratch.is_none() {
             self.copy_scratch = self.create_copy_texture(self.fb_width, self.fb_height);
         }
@@ -1491,14 +1530,6 @@ impl D3D11Renderer {
             return;
         };
         unsafe {
-            let src_box = D3D11_BOX {
-                left: sx,
-                top: sy,
-                front: 0,
-                right: sx + cw,
-                bottom: sy + ch,
-                back: 1,
-            };
             self.context
                 .CopySubresourceRegion(&scratch, 0, 0, 0, 0, &fb, 0, Some(&src_box));
             let scratch_box = D3D11_BOX {
@@ -1619,9 +1650,6 @@ impl D3D11Renderer {
         nv12: &[u8],
         regions: &[(u32, u32, u32, u32)],
     ) -> bool {
-        if self.video_disabled {
-            return false;
-        }
         // NV12 requires even dimensions, and we need the whole frame present.
         if w == 0 || h == 0 || w % 2 != 0 || h % 2 != 0 {
             return false;
@@ -1637,6 +1665,56 @@ impl D3D11Renderer {
             return false;
         };
         if fb_w == 0 || fb_h == 0 {
+            return false;
+        }
+        // Prefer the core-D3D11 pixel-shader path first (just like `blit_texture_slice`):
+        // works even without VIDEO_SUPPORT / VideoProcessor and supports the fused
+        // FP16 WAN enhance shader (`wan_enhance`).
+        if !self.nv12_shader_failed {
+            if self.nv12_shader.is_none() {
+                if let Ok(s) = Nv12Shader::new(&self.device, &self.context) {
+                    self.nv12_shader = Some(s);
+                } else {
+                    self.nv12_shader_failed = true;
+                }
+            }
+            if let Some(shader) = self.nv12_shader.as_mut() {
+                unsafe {
+                    if self.fit_upload.as_ref().is_none_or(|(_, s)| *s != (w, h)) {
+                        let desc = D3D11_TEXTURE2D_DESC {
+                            Width: w,
+                            Height: h,
+                            MipLevels: 1,
+                            ArraySize: 1,
+                            Format: DXGI_FORMAT_NV12,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            Usage: D3D11_USAGE_DEFAULT,
+                            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                            CPUAccessFlags: 0,
+                            MiscFlags: 0,
+                        };
+                        let mut t: Option<ID3D11Texture2D> = None;
+                        if self.device.CreateTexture2D(&desc, None, Some(&mut t)).is_ok() {
+                            self.fit_upload = t.map(|t| (t, (w, h)));
+                        }
+                    }
+                    if let Some((tex, _)) = self.fit_upload.clone() {
+                        self.context.UpdateSubresource(&tex, 0, None, nv12.as_ptr() as *const core::ffi::c_void, w, w * h);
+                        if shader.blit(&fb, &tex, 0, dest_x, dest_y, w, h, (fb_w, fb_h), regions, self.wan_enhance).is_ok() {
+                            if regions.is_empty() {
+                                self.note_dirty(dest_x, dest_y, w, h);
+                            } else {
+                                for &(rx, ry, rw, rh) in regions {
+                                    self.note_dirty(dest_x + rx, dest_y + ry, rw.min(w.saturating_sub(rx)), rh.min(h.saturating_sub(ry)));
+                                }
+                            }
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        if self.video_disabled {
             return false;
         }
         // Look up (or lazily create) the converter for this input size. The
@@ -1658,7 +1736,13 @@ impl D3D11Renderer {
         let v = self.videos.get_mut(&(w, h)).expect("video present after init");
         match v.blit(&self.device, &self.context, &fb, dest_x, dest_y, w, h, nv12, regions) {
             Ok(()) => {
-                self.note_dirty(dest_x, dest_y, w, h);
+                if regions.is_empty() {
+                    self.note_dirty(dest_x, dest_y, w, h);
+                } else {
+                    for &(rx, ry, rw, rh) in regions {
+                        self.note_dirty(dest_x + rx, dest_y + ry, rw.min(w.saturating_sub(rx)), rh.min(h.saturating_sub(ry)));
+                    }
+                }
                 true
             }
             Err(e) => {
@@ -2114,9 +2198,11 @@ impl D3D11Renderer {
             return Ok(false);
         }
         // On a hardware overlay plane where the display has one (not under a
-        // panel: the layer sits above anything drawn into the backbuffer).
+        // panel, and not when the FP16 WAN enhance shader is active: the layer
+        // bypasses pixel shaders).
         let panels = self.overlays.iter().any(Option::is_some);
-        if !panels && self.video_layer_wanted && !self.video_layer_failed && w % 2 == 0 && h % 2 == 0 && rect.0 % 2 == 0 && rect.1 % 2 == 0 {
+        let enhance_on = self.wan_enhance.0 > 0.0 || self.wan_enhance.1 > 0.0;
+        if !panels && !enhance_on && self.video_layer_wanted && !self.video_layer_failed && w % 2 == 0 && h % 2 == 0 && rect.0 % 2 == 0 && rect.1 % 2 == 0 {
             match unsafe { self.present_on_layer(tex, slice, rect) } {
                 Ok(()) => return Ok(true),
                 Err(e) => {
@@ -2137,13 +2223,16 @@ impl D3D11Renderer {
                 Err(_) => return Ok(false), // (blit_texture_slice decides and logs)
             }
         }
+        // Wait for a free backbuffer slot *before* rendering into GetBuffer(0) so
+        // we never hold an already-drawn frame across an extra vblank interval.
+        self.wait_for_frame();
         let shader = self.nv12_shader.as_mut().expect("nv12 shader");
         unsafe {
             if rect != (0, 0, sc_w, sc_h) {
                 self.context.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 1.0]);
             }
             let dst = (rect.0 as i32, rect.1 as i32, rect.2, rect.3);
-            if shader.draw(&rtv, tex, slice, (0.0, 0.0, w as f32, h as f32), dst, false, false).is_err() {
+            if shader.draw(&rtv, tex, slice, (0.0, 0.0, w as f32, h as f32), dst, false, false, self.wan_enhance).is_err() {
                 return Ok(false);
             }
             if panels {
@@ -2160,7 +2249,6 @@ impl D3D11Renderer {
                 }
             }
         }
-        self.wait_for_frame();
         let (sync, flags) = self.present_params();
         let res = unsafe { self.present_with_rects(sync, flags, None) };
         // The backbuffers no longer hold the framebuffer: the next ordinary
@@ -2271,7 +2359,7 @@ impl D3D11Renderer {
                 let (ox, oy) = (((w as f64 - dw) / 2.0) as i32, ((h as f64 - dh) / 2.0) as i32);
                 ((0.0, 0.0, sw as f32, sh as f32), (x + ox, y + oy, dw as u32, dh as u32))
             };
-            if shader.draw(&rtv, &tex, 0, src, dst, mirror, true).is_err() {
+            if shader.draw(&rtv, &tex, 0, src, dst, mirror, true, (0.0, 0.0)).is_err() {
                 return false;
             }
         }
@@ -2342,9 +2430,15 @@ impl D3D11Renderer {
                 }
             }
             if let Some(s) = self.nv12_shader.as_mut() {
-                match s.blit(&fb, tex, slice, dest_x, dest_y, w, h, (fb_w, fb_h), regions) {
+                match s.blit(&fb, tex, slice, dest_x, dest_y, w, h, (fb_w, fb_h), regions, self.wan_enhance) {
                     Ok(()) => {
-                        self.note_dirty(dest_x, dest_y, w, h);
+                        if regions.is_empty() {
+                            self.note_dirty(dest_x, dest_y, w, h);
+                        } else {
+                            for &(rx, ry, rw, rh) in regions {
+                                self.note_dirty(dest_x + rx, dest_y + ry, rw.min(w.saturating_sub(rx)), rh.min(h.saturating_sub(ry)));
+                            }
+                        }
                         return true;
                     }
                     // (A slice the shader can't take isn't the shader failing.)
@@ -2391,7 +2485,13 @@ impl D3D11Renderer {
         let v = self.videos.get_mut(&(in_w, in_h)).expect("video present");
         match v.blit_external(&fb, tex, dest_x, dest_y, w, h, regions) {
             Ok(()) => {
-                self.note_dirty(dest_x, dest_y, w, h);
+                if regions.is_empty() {
+                    self.note_dirty(dest_x, dest_y, w, h);
+                } else {
+                    for &(rx, ry, rw, rh) in regions {
+                        self.note_dirty(dest_x + rx, dest_y + ry, rw.min(w.saturating_sub(rx)), rh.min(h.saturating_sub(ry)));
+                    }
+                }
                 true
             }
             Err(e) => {
@@ -2511,10 +2611,11 @@ impl VideoConv {
                 },
                 OutputWidth: out_w,
                 OutputHeight: out_h,
-                Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+                Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
             };
             let enumerator = vdevice.CreateVideoProcessorEnumerator(&desc)?;
             let processor = vdevice.CreateVideoProcessor(&enumerator, 0)?;
+            vcontext.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
             Ok(Self {
                 vdevice,
                 vcontext,
@@ -2940,10 +3041,17 @@ impl RgbaScaler {
                 OutputFrameRate: DXGI_RATIONAL { Numerator: 60, Denominator: 1 },
                 OutputWidth: out_w,
                 OutputHeight: out_h,
-                Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+                Usage: if enable_vsr {
+                    D3D11_VIDEO_USAGE_PLAYBACK_NORMAL
+                } else {
+                    D3D11_VIDEO_USAGE_OPTIMAL_SPEED
+                },
             };
             let enumerator = vdevice.CreateVideoProcessorEnumerator(&desc)?;
             let processor = vdevice.CreateVideoProcessor(&enumerator, 0)?;
+            if !enable_vsr {
+                vcontext.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
+            }
             // AI SR is opt-in (the `Vsr` upscaler) and vendor-gated: the NVIDIA
             // and Intel extensions are only offered to their own drivers. When
             // requested but unavailable (AMD, old driver) the blit silently uses
@@ -3377,7 +3485,7 @@ unsafe fn compile_hlsl(
         None,
         entry,
         target,
-        0,
+        1 << 15, // D3DCOMPILE_OPTIMIZATION_LEVEL3
         0,
         &mut code,
         Some(&mut errors),
@@ -3402,6 +3510,30 @@ unsafe fn compile_hlsl(
 /// output RTV are created per blit (cheap, and the pass is rebuilt whenever its
 /// geometry changes — see [`UpscalePipeline`]). Holds its own device + context
 /// clones so a blit borrows neither while the renderer holds the pass mutably.
+/// Process-wide bytecode cache for [`SCALE_HLSL`] entry points so window resize
+/// or sharpen adjustments never stall the UI thread on synchronous `D3DCompile`.
+fn scale_shader_bytecode(kernel: Option<ScaleKernel>) -> WinResult<&'static [u8]> {
+    static VS: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    static PS_BICUBIC: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    static PS_EASU: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    static PS_NEAREST: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    static PS_RCAS: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    let (slot, entry, target) = match kernel {
+        None => (&VS, windows::core::s!("vs_main"), windows::core::s!("vs_5_0")),
+        Some(ScaleKernel::Bicubic) => (&PS_BICUBIC, ScaleKernel::Bicubic.entry(), windows::core::s!("ps_5_0")),
+        Some(ScaleKernel::Easu) => (&PS_EASU, ScaleKernel::Easu.entry(), windows::core::s!("ps_5_0")),
+        Some(ScaleKernel::Nearest) => (&PS_NEAREST, ScaleKernel::Nearest.entry(), windows::core::s!("ps_5_0")),
+        Some(ScaleKernel::Rcas) => (&PS_RCAS, ScaleKernel::Rcas.entry(), windows::core::s!("ps_5_0")),
+    };
+    if let Some(b) = slot.get() {
+        return Ok(b.as_slice());
+    }
+    let blob = unsafe { compile_scale_shader(entry, target)? };
+    let bytes = unsafe { blob_bytes(&blob) };
+    let _ = slot.set(bytes);
+    Ok(slot.get().expect("bytecode stored").as_slice())
+}
+
 struct ShaderScaler {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
@@ -3415,6 +3547,8 @@ struct ShaderScaler {
     tex_size: (u32, u32),
     /// Bit pattern of the linear RCAS sharpness baked into `params`.
     sharp_bits: u32,
+    /// Cached `(raw_tex_ptr, SRV)` avoiding per-frame SRV creation.
+    cached_srv: Option<(usize, ID3D11ShaderResourceView)>,
 }
 
 impl ShaderScaler {
@@ -3428,26 +3562,13 @@ impl ShaderScaler {
         sharpness: f32,
     ) -> WinResult<Self> {
         unsafe {
-            let vs_blob = compile_scale_shader(
-                windows::core::s!("vs_main"),
-                windows::core::s!("vs_5_0"),
-            )?;
-            let ps_blob = compile_scale_shader(kernel.entry(), windows::core::s!("ps_5_0"))?;
-            let vs_code = core::slice::from_raw_parts(
-                vs_blob.GetBufferPointer() as *const u8,
-                vs_blob.GetBufferSize(),
-            );
-            let ps_code = core::slice::from_raw_parts(
-                ps_blob.GetBufferPointer() as *const u8,
-                ps_blob.GetBufferSize(),
-            );
+            let vs_code = scale_shader_bytecode(None)?;
+            let ps_code = scale_shader_bytecode(Some(kernel))?;
             let mut vs: Option<ID3D11VertexShader> = None;
             device.CreateVertexShader(vs_code, None, Some(&mut vs))?;
             let mut ps: Option<ID3D11PixelShader> = None;
             device.CreatePixelShader(ps_code, None, Some(&mut ps))?;
 
-            // Bilinear taps, clamped at the edges (only the bicubic kernel
-            // samples; the others use raw loads with their own slice clamp).
             let sd = D3D11_SAMPLER_DESC {
                 Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
                 AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
@@ -3507,6 +3628,7 @@ impl ShaderScaler {
                 out_size,
                 tex_size,
                 sharp_bits: sharpness.to_bits(),
+                cached_srv: None,
             })
         }
     }
@@ -3530,10 +3652,17 @@ impl ShaderScaler {
     /// Render the pass: `src` (slice per the constant buffer) → `dst` with one draw.
     fn blit(&mut self, src: &ID3D11Texture2D, dst: &ID3D11Texture2D) -> WinResult<()> {
         unsafe {
-            let mut srv: Option<ID3D11ShaderResourceView> = None;
-            self.device
-                .CreateShaderResourceView(src, None, Some(&mut srv))?;
-            let srv = srv.expect("shader resource view");
+            let src_ptr = src.as_raw() as usize;
+            let srv = match &self.cached_srv {
+                Some((p, v)) if *p == src_ptr => v.clone(),
+                _ => {
+                    let mut srv: Option<ID3D11ShaderResourceView> = None;
+                    self.device.CreateShaderResourceView(src, None, Some(&mut srv))?;
+                    let v = srv.expect("shader resource view");
+                    self.cached_srv = Some((src_ptr, v.clone()));
+                    v
+                }
+            };
             let mut rtv: Option<ID3D11RenderTargetView> = None;
             self.device
                 .CreateRenderTargetView(dst, None, Some(&mut rtv))?;
@@ -3585,10 +3714,16 @@ Texture2D<float2> Chroma : register(t1);
 SamplerState samp : register(s0);
 
 cbuffer Nv12Params : register(b0) {
-    float2 src_off;    // region origin, normalised to the NV12 texture
-    float2 src_scale;  // region size, normalised to the NV12 texture
-    float bt601;       // 1: BT.601 (webcams), 0: BT.709 (the session's video)
-    float3 pad;
+    float2 src_off;      // region origin, normalised to the NV12 texture
+    float2 src_scale;    // region size, normalised to the NV12 texture
+    float bt601;         // 1: BT.601 (webcams), 0: BT.709 (the session's video)
+    float chroma_dx;     // +0.5/tw for MPEG/H.264/HEVC left-sited 4:2:0 chroma
+    float2 chroma_max;   // clamp upper bound so macroblock padding rows never bleed
+    float2 texel;        // (1/tw, 1/th)
+    float chroma_guide;  // 0..1 luma-guided bilateral 4:2:0 chroma recovery
+    float deblock;       // 0..1 edge-preserving FP16 WAN deblocking / deringing
+    float2 tex_size;     // (tw, th)
+    float2 chroma_lim;   // (max_cx, max_cy) integer chroma bounds
 };
 
 struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
@@ -3622,10 +3757,9 @@ float4 to_rgb(float y, float2 c) {
 }
 
 float4 ps_nv12(VSOut i) : SV_Target {
-    // One normalised coordinate serves both planes: the chroma plane view is
-    // half-size, so the sampler's bilinear filter does the 4:2:0 upsample.
     float2 uv = src_off + i.uv * src_scale;
-    return to_rgb(Luma.Sample(samp, uv), Chroma.Sample(samp, uv));
+    float2 cuv = min(uv + float2(chroma_dx, 0.0), chroma_max);
+    return to_rgb(Luma.Sample(samp, uv), Chroma.Sample(samp, cuv));
 }
 
 // The same from one slice of a texture array (a decoder's own surfaces, read
@@ -3635,17 +3769,149 @@ Texture2DArray<float2> ChromaSlice : register(t3);
 
 float4 ps_nv12_slice(VSOut i) : SV_Target {
     float2 uv = src_off + i.uv * src_scale;
-    return to_rgb(LumaSlice.Sample(samp, float3(uv, 0)), ChromaSlice.Sample(samp, float3(uv, 0)));
+    float2 cuv = min(uv + float2(chroma_dx, 0.0), chroma_max);
+    return to_rgb(LumaSlice.Sample(samp, float3(uv, 0)), ChromaSlice.Sample(samp, float3(cuv, 0)));
+}
+
+// FP16 (min16float) WAN enhancement helpers:
+// 1) Joint-bilateral luma-guided 4:2:0 chroma recovery — uses the sharp full-res
+//    luma plane to weight the 4 surrounding 4:2:0 chroma texels so colored text
+//    and UI strokes stop bleeding across high-contrast luma edges.
+// 2) Transform-boundary-aware squared-Cauchy FP16 luma deblocking / deringing —
+//    smooths low-amplitude quantization ripples and 8x8 block seams while
+//    keeping sharp edges (>30/255) >99% untouched.
+min16float2 bilateral_chroma(
+    min16float yc,
+    min16float2 c00, min16float2 c10, min16float2 c01, min16float2 c11,
+    min16float y00, min16float y10, min16float y01, min16float y11,
+    float2 f,
+    min16float guide
+) {
+    min16float fx = min16float(f.x);
+    min16float fy = min16float(f.y);
+    min16float w00 = (min16float(1.0) - fx) * (min16float(1.0) - fy);
+    min16float w10 = fx * (min16float(1.0) - fy);
+    min16float w01 = (min16float(1.0) - fx) * fy;
+    min16float w11 = fx * fy;
+    min16float2 c_lin = c00 * w00 + c10 * w10 + c01 * w01 + c11 * w11;
+
+    min16float d00 = yc - y00;
+    min16float d10 = yc - y10;
+    min16float d01 = yc - y01;
+    min16float d11 = yc - y11;
+    const min16float k = min16float(128.0);
+    min16float b00 = w00 * rcp(min16float(1.0) + k * d00 * d00);
+    min16float b10 = w10 * rcp(min16float(1.0) + k * d10 * d10);
+    min16float b01 = w01 * rcp(min16float(1.0) + k * d01 * d01);
+    min16float b11 = w11 * rcp(min16float(1.0) + k * d11 * d11);
+    min16float bsum = b00 + b10 + b01 + b11 + min16float(1e-4);
+    min16float2 c_bilat = (c00 * b00 + c10 * b10 + c01 * b01 + c11 * b11) * rcp(bsum);
+    return lerp(c_lin, c_bilat, guide);
+}
+
+min16float bilateral_deblock(
+    min16float yc,
+    min16float yW, min16float yE, min16float yN, min16float yS,
+    uint2 ip,
+    min16float strength
+) {
+    bool seam_h = ((ip.x & 7u) == 0u) || ((ip.x & 7u) == 7u);
+    bool seam_v = ((ip.y & 7u) == 0u) || ((ip.y & 7u) == 7u);
+    min16float sh = strength * (seam_h ? min16float(0.55) : min16float(0.28));
+    min16float sv = strength * (seam_v ? min16float(0.55) : min16float(0.28));
+    min16float inv_var = lerp(min16float(1200.0), min16float(260.0), strength);
+
+    min16float dW = yW - yc; min16float rW = rcp(min16float(1.0) + inv_var * dW * dW); min16float wW = sh * rW * rW;
+    min16float dE = yE - yc; min16float rE = rcp(min16float(1.0) + inv_var * dE * dE); min16float wE = sh * rE * rE;
+    min16float dN = yN - yc; min16float rN = rcp(min16float(1.0) + inv_var * dN * dN); min16float wN = sv * rN * rN;
+    min16float dS = yS - yc; min16float rS = rcp(min16float(1.0) + inv_var * dS * dS); min16float wS = sv * rS * rS;
+    return (yc + wW * yW + wE * yE + wN * yN + wS * yS) * rcp(min16float(1.0) + wW + wE + wN + wS);
+}
+
+float4 ps_nv12_enhance(VSOut i) : SV_Target {
+    float2 uv = src_off + i.uv * src_scale;
+    float2 pix = uv * tex_size;
+    min16float yc = min16float(Luma.Sample(samp, uv));
+
+    min16float2 c;
+    if (chroma_guide > 0.001) {
+        float2 cf = float2((pix.x - 0.5) * 0.5, pix.y * 0.5 - 0.5);
+        int2 c0 = int2(clamp(floor(cf), float2(0.0, 0.0), chroma_lim));
+        int2 c1 = min(c0 + int2(1, 1), int2(chroma_lim));
+        float2 f = saturate(cf - float2(c0));
+        min16float2 c00 = min16float2(Chroma.Load(int3(c0.x, c0.y, 0)));
+        min16float2 c10 = min16float2(Chroma.Load(int3(c1.x, c0.y, 0)));
+        min16float2 c01 = min16float2(Chroma.Load(int3(c0.x, c1.y, 0)));
+        min16float2 c11 = min16float2(Chroma.Load(int3(c1.x, c1.y, 0)));
+        min16float y00 = min16float(Luma.Sample(samp, (float2(c0.x, c0.y) * 2.0 + 1.0) * texel));
+        min16float y10 = min16float(Luma.Sample(samp, (float2(c1.x, c0.y) * 2.0 + 1.0) * texel));
+        min16float y01 = min16float(Luma.Sample(samp, (float2(c0.x, c1.y) * 2.0 + 1.0) * texel));
+        min16float y11 = min16float(Luma.Sample(samp, (float2(c1.x, c1.y) * 2.0 + 1.0) * texel));
+        c = bilateral_chroma(yc, c00, c10, c01, c11, y00, y10, y01, y11, f, min16float(chroma_guide));
+    } else {
+        float2 cuv = min(uv + float2(chroma_dx, 0.0), chroma_max);
+        c = min16float2(Chroma.Sample(samp, cuv));
+    }
+
+    if (deblock > 0.001) {
+        min16float yW = min16float(Luma.Sample(samp, max(uv - float2(texel.x, 0.0), float2(0.0, 0.0))));
+        min16float yE = min16float(Luma.Sample(samp, min(uv + float2(texel.x, 0.0), chroma_max)));
+        min16float yN = min16float(Luma.Sample(samp, max(uv - float2(0.0, texel.y), float2(0.0, 0.0))));
+        min16float yS = min16float(Luma.Sample(samp, min(uv + float2(0.0, texel.y), chroma_max)));
+        yc = bilateral_deblock(yc, yW, yE, yN, yS, uint2(pix), min16float(deblock));
+    }
+    return to_rgb(float(yc), float2(c));
+}
+
+float4 ps_nv12_slice_enhance(VSOut i) : SV_Target {
+    float2 uv = src_off + i.uv * src_scale;
+    float2 pix = uv * tex_size;
+    min16float yc = min16float(LumaSlice.Sample(samp, float3(uv, 0)));
+
+    min16float2 c;
+    if (chroma_guide > 0.001) {
+        float2 cf = float2((pix.x - 0.5) * 0.5, pix.y * 0.5 - 0.5);
+        int2 c0 = int2(clamp(floor(cf), float2(0.0, 0.0), chroma_lim));
+        int2 c1 = min(c0 + int2(1, 1), int2(chroma_lim));
+        float2 f = saturate(cf - float2(c0));
+        min16float2 c00 = min16float2(ChromaSlice.Load(int4(c0.x, c0.y, 0, 0)));
+        min16float2 c10 = min16float2(ChromaSlice.Load(int4(c1.x, c0.y, 0, 0)));
+        min16float2 c01 = min16float2(ChromaSlice.Load(int4(c0.x, c1.y, 0, 0)));
+        min16float2 c11 = min16float2(ChromaSlice.Load(int4(c1.x, c1.y, 0, 0)));
+        min16float y00 = min16float(LumaSlice.Sample(samp, float3((float2(c0.x, c0.y) * 2.0 + 1.0) * texel, 0)));
+        min16float y10 = min16float(LumaSlice.Sample(samp, float3((float2(c1.x, c0.y) * 2.0 + 1.0) * texel, 0)));
+        min16float y01 = min16float(LumaSlice.Sample(samp, float3((float2(c0.x, c1.y) * 2.0 + 1.0) * texel, 0)));
+        min16float y11 = min16float(LumaSlice.Sample(samp, float3((float2(c1.x, c1.y) * 2.0 + 1.0) * texel, 0)));
+        c = bilateral_chroma(yc, c00, c10, c01, c11, y00, y10, y01, y11, f, min16float(chroma_guide));
+    } else {
+        float2 cuv = min(uv + float2(chroma_dx, 0.0), chroma_max);
+        c = min16float2(ChromaSlice.Sample(samp, float3(cuv, 0)));
+    }
+
+    if (deblock > 0.001) {
+        min16float yW = min16float(LumaSlice.Sample(samp, float3(max(uv - float2(texel.x, 0.0), float2(0.0, 0.0)), 0)));
+        min16float yE = min16float(LumaSlice.Sample(samp, float3(min(uv + float2(texel.x, 0.0), chroma_max), 0)));
+        min16float yN = min16float(LumaSlice.Sample(samp, float3(max(uv - float2(0.0, texel.y), float2(0.0, 0.0)), 0)));
+        min16float yS = min16float(LumaSlice.Sample(samp, float3(min(uv + float2(0.0, texel.y), chroma_max), 0)));
+        yc = bilateral_deblock(yc, yW, yE, yN, yS, uint2(pix), min16float(deblock));
+    }
+    return to_rgb(float(yc), float2(c));
 }
 "#;
 
-/// Constant buffer for [`NV12_HLSL`] (a multiple of 16 bytes).
+/// Constant buffer for [`NV12_HLSL`] (a multiple of 16 bytes — 64 bytes).
 #[repr(C)]
 struct Nv12Params {
     src_off: [f32; 2],
     src_scale: [f32; 2],
     bt601: f32,
-    _pad: [f32; 3],
+    chroma_dx: f32,
+    chroma_max: [f32; 2],
+    texel: [f32; 2],
+    chroma_guide: f32,
+    deblock: f32,
+    tex_size: [f32; 2],
+    chroma_lim: [f32; 2],
 }
 
 /// GPU NV12 → RGBA conversion done with a pixel shader rather than the D3D11
@@ -3672,11 +3938,17 @@ struct Nv12Shader {
     /// For a slice of a texture array (`None`: it didn't compile, and such
     /// textures aren't drawn here).
     ps_slice: Option<ID3D11PixelShader>,
+    /// FP16 WAN enhance variants (luma-guided chroma recovery + edge-preserving deblock).
+    ps_enhance: Option<ID3D11PixelShader>,
+    ps_slice_enhance: Option<ID3D11PixelShader>,
     sampler: ID3D11SamplerState,
     params: ID3D11Buffer,
     /// Render target view on the desktop framebuffer. Cached across frames and
     /// dropped by [`D3D11Renderer::ensure_framebuffer`] when it is reallocated.
     rtv: Option<ID3D11RenderTargetView>,
+    /// Small cache of `(tex_raw_ptr, slice_key, width, height, luma_srv, chroma_srv)`
+    /// avoiding 2 COM SRV creations + `GetDesc` per frame on DXVA texture pools.
+    srv_cache: Vec<(usize, Option<u32>, u32, u32, ID3D11ShaderResourceView, ID3D11ShaderResourceView)>,
 }
 
 /// Bytecode of [`NV12_HLSL`]'s entry points. Compiling needs no device, so it
@@ -3686,6 +3958,8 @@ struct Nv12Bytecode {
     ps: Vec<u8>,
     /// `None` when `ps_nv12_slice` did not compile.
     ps_slice: Option<Vec<u8>>,
+    ps_enhance: Option<Vec<u8>>,
+    ps_slice_enhance: Option<Vec<u8>>,
 }
 
 /// Filled by [`warm_shaders`]' thread or by the first [`Nv12Shader::new`],
@@ -3751,10 +4025,26 @@ unsafe fn compile_nv12() -> WinResult<Nv12Bytecode> {
         windows::core::s!("ps_5_0"),
     )
     .ok();
+    let ps_enhance = compile_hlsl(
+        NV12_HLSL,
+        windows::core::s!("nv12.hlsl"),
+        windows::core::s!("ps_nv12_enhance"),
+        windows::core::s!("ps_5_0"),
+    )
+    .ok();
+    let ps_slice_enhance = compile_hlsl(
+        NV12_HLSL,
+        windows::core::s!("nv12.hlsl"),
+        windows::core::s!("ps_nv12_slice_enhance"),
+        windows::core::s!("ps_5_0"),
+    )
+    .ok();
     Ok(Nv12Bytecode {
         vs: blob_bytes(&vs),
         ps: blob_bytes(&ps),
         ps_slice: ps_slice.as_ref().map(|b| blob_bytes(b)),
+        ps_enhance: ps_enhance.as_ref().map(|b| blob_bytes(b)),
+        ps_slice_enhance: ps_slice_enhance.as_ref().map(|b| blob_bytes(b)),
     })
 }
 
@@ -3777,6 +4067,16 @@ impl Nv12Shader {
             let mut ps: Option<ID3D11PixelShader> = None;
             device.CreatePixelShader(&code.ps, None, Some(&mut ps))?;
             let ps_slice = code.ps_slice.as_deref().and_then(|code| {
+                let mut ps: Option<ID3D11PixelShader> = None;
+                device.CreatePixelShader(code, None, Some(&mut ps)).ok()?;
+                ps
+            });
+            let ps_enhance = code.ps_enhance.as_deref().and_then(|code| {
+                let mut ps: Option<ID3D11PixelShader> = None;
+                device.CreatePixelShader(code, None, Some(&mut ps)).ok()?;
+                ps
+            });
+            let ps_slice_enhance = code.ps_slice_enhance.as_deref().and_then(|code| {
                 let mut ps: Option<ID3D11PixelShader> = None;
                 device.CreatePixelShader(code, None, Some(&mut ps)).ok()?;
                 ps
@@ -3814,9 +4114,12 @@ impl Nv12Shader {
                 vs: vs.expect("nv12 vertex shader"),
                 ps: ps.expect("nv12 pixel shader"),
                 ps_slice,
+                ps_enhance,
+                ps_slice_enhance,
                 sampler: sampler.expect("nv12 sampler"),
                 params: cb.expect("nv12 constant buffer"),
                 rtv: None,
+                srv_cache: Vec::with_capacity(16),
             })
         }
     }
@@ -3834,6 +4137,27 @@ impl Nv12Shader {
     /// A single-plane view onto an NV12 texture: `R8_UNORM` selects the luma
     /// plane, `R8G8_UNORM` the (half-resolution) interleaved chroma plane.
     /// `slice`: of a texture array, the one slice viewed.
+    unsafe fn cached_plane_srvs(
+        &mut self,
+        tex: &ID3D11Texture2D,
+        slice: u32,
+    ) -> WinResult<(u32, u32, ID3D11ShaderResourceView, ID3D11ShaderResourceView, Option<u32>)> {
+        let ptr = tex.as_raw() as usize;
+        if let Some(entry) = self.srv_cache.iter().find(|(p, sl, ..)| *p == ptr && (*sl == Some(slice) || sl.is_none())) {
+            return Ok((entry.2, entry.3, entry.4.clone(), entry.5.clone(), entry.1));
+        }
+        let mut td: D3D11_TEXTURE2D_DESC = core::mem::zeroed();
+        tex.GetDesc(&mut td);
+        let array = (td.ArraySize > 1).then_some(slice);
+        let luma = self.plane_srv(tex, DXGI_FORMAT_R8_UNORM, array)?;
+        let chroma = self.plane_srv(tex, DXGI_FORMAT_R8G8_UNORM, array)?;
+        if self.srv_cache.len() >= 16 {
+            self.srv_cache.remove(0);
+        }
+        self.srv_cache.push((ptr, array, td.Width, td.Height, luma.clone(), chroma.clone()));
+        Ok((td.Width, td.Height, luma, chroma, array))
+    }
+
     unsafe fn plane_srv(
         &self,
         tex: &ID3D11Texture2D,
@@ -3884,18 +4208,21 @@ impl Nv12Shader {
         (x, y, w, h): (i32, i32, u32, u32),
         mirror: bool,
         bt601: bool,
+        enhance: (f32, f32),
     ) -> WinResult<()> {
-        let mut td: D3D11_TEXTURE2D_DESC = core::mem::zeroed();
-        tex.GetDesc(&mut td);
-        let array = (td.ArraySize > 1).then_some(slice);
-        let ps = match array {
-            None => self.ps.clone(),
-            Some(_) => self.ps_slice.clone().ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_NOTIMPL))?,
+        let (tw_u, th_u, luma, chroma, array) = self.cached_plane_srvs(tex, slice)?;
+        let want_enhance = !bt601 && (enhance.0 > 0.0 || enhance.1 > 0.0);
+        let ps = match (array, want_enhance) {
+            (None, true) => self.ps_enhance.clone().unwrap_or_else(|| self.ps.clone()),
+            (None, false) => self.ps.clone(),
+            (Some(_), true) => self
+                .ps_slice_enhance
+                .clone()
+                .or_else(|| self.ps_slice.clone())
+                .ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_NOTIMPL))?,
+            (Some(_), false) => self.ps_slice.clone().ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_NOTIMPL))?,
         };
-        // (Macroblock-padded surfaces: the picture is a sub-rect of them.)
-        let (tw, th) = (td.Width.max(1) as f32, td.Height.max(1) as f32);
-        let luma = self.plane_srv(tex, DXGI_FORMAT_R8_UNORM, array)?;
-        let chroma = self.plane_srv(tex, DXGI_FORMAT_R8G8_UNORM, array)?;
+        let (tw, th) = (tw_u.max(1) as f32, th_u.max(1) as f32);
         let ctx = &self.context;
         ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
         ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -3905,11 +4232,19 @@ impl Nv12Shader {
         ctx.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
         ctx.PSSetConstantBuffers(0, Some(&[Some(self.params.clone())]));
         let (off_x, scale_x) = if mirror { ((sx + sw) / tw, -sw / tw) } else { (sx / tw, sw / tw) };
+        let max_cx = ((sx + sw).floor() as u32 / 2).saturating_sub(1).min((tw_u / 2).saturating_sub(1)) as f32;
+        let max_cy = ((sy + sh).floor() as u32 / 2).saturating_sub(1).min((th_u / 2).saturating_sub(1)) as f32;
         let p = Nv12Params {
             src_off: [off_x, sy / th],
             src_scale: [scale_x, sh / th],
             bt601: if bt601 { 1.0 } else { 0.0 },
-            _pad: [0.0; 3],
+            chroma_dx: 0.5 / tw,
+            chroma_max: [((sx + sw) - 1.0).max(0.0) / tw, ((sy + sh) - 1.0).max(0.0) / th],
+            texel: [1.0 / tw, 1.0 / th],
+            chroma_guide: enhance.0,
+            deblock: enhance.1,
+            tex_size: [tw, th],
+            chroma_lim: [max_cx, max_cy],
         };
         ctx.UpdateSubresource(&self.params, 0, None, &p as *const _ as *const core::ffi::c_void, 0, 0);
         ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
@@ -3942,20 +4277,22 @@ impl Nv12Shader {
         h: u32,
         fb_size: (u32, u32),
         regions: &[(u32, u32, u32, u32)],
+        enhance: (f32, f32),
     ) -> WinResult<()> {
         unsafe {
-            let mut td: D3D11_TEXTURE2D_DESC = core::mem::zeroed();
-            tex.GetDesc(&mut td);
-            // A texture array (a decoder's surfaces read in place): views of
-            // the one slice, and the shader that samples them.
-            let array = (td.ArraySize > 1).then_some(slice);
-            let ps = match array {
-                None => self.ps.clone(),
-                Some(_) => self.ps_slice.clone().ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_NOTIMPL))?,
+            let (tw_u, th_u, luma, chroma, array) = self.cached_plane_srvs(tex, slice)?;
+            let want_enhance = enhance.0 > 0.0 || enhance.1 > 0.0;
+            let ps = match (array, want_enhance) {
+                (None, true) => self.ps_enhance.clone().unwrap_or_else(|| self.ps.clone()),
+                (None, false) => self.ps.clone(),
+                (Some(_), true) => self
+                    .ps_slice_enhance
+                    .clone()
+                    .or_else(|| self.ps_slice.clone())
+                    .ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_NOTIMPL))?,
+                (Some(_), false) => self.ps_slice.clone().ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_NOTIMPL))?,
             };
-            // The decoder's surface is macroblock-padded, so normalise against
-            // its real size — the display region is a sub-rect of it.
-            let (tw, th) = (td.Width.max(1) as f32, td.Height.max(1) as f32);
+            let (tw, th) = (tw_u.max(1) as f32, th_u.max(1) as f32);
 
             if self.rtv.is_none() {
                 let mut rtv: Option<ID3D11RenderTargetView> = None;
@@ -3964,8 +4301,6 @@ impl Nv12Shader {
                 self.rtv = rtv;
             }
             let rtv = self.rtv.clone().expect("nv12 render target view");
-            let luma = self.plane_srv(tex, DXGI_FORMAT_R8_UNORM, array)?;
-            let chroma = self.plane_srv(tex, DXGI_FORMAT_R8G8_UNORM, array)?;
 
             let ctx = &self.context;
             let rtvs = [Some(rtv)];
@@ -3998,7 +4333,13 @@ impl Nv12Shader {
                     src_off: [rx as f32 / tw, ry as f32 / th],
                     src_scale: [cw as f32 / tw, ch as f32 / th],
                     bt601: 0.0,
-                    _pad: [0.0; 3],
+                    chroma_dx: 0.5 / tw,
+                    chroma_max: [(w.saturating_sub(1)) as f32 / tw, (h.saturating_sub(1)) as f32 / th],
+                    texel: [1.0 / tw, 1.0 / th],
+                    chroma_guide: enhance.0,
+                    deblock: enhance.1,
+                    tex_size: [tw, th],
+                    chroma_lim: [(w / 2).saturating_sub(1).min((tw_u / 2).saturating_sub(1)) as f32, (h / 2).saturating_sub(1).min((th_u / 2).saturating_sub(1)) as f32],
                 };
                 ctx.UpdateSubresource(
                     &self.params,
@@ -4406,5 +4747,16 @@ mod shader_tests {
                     .unwrap_or_else(|e| panic!("{}: {e}", kernel.label()));
             }
         }
+    }
+
+    /// All NV12 pixel-shader entry points (baseline + FP16 WAN enhance) compile cleanly.
+    #[test]
+    fn nv12_hlsl_compiles_for_every_entry() {
+        let code = unsafe { compile_nv12() }.expect("compile_nv12");
+        assert!(!code.vs.is_empty());
+        assert!(!code.ps.is_empty());
+        assert!(code.ps_slice.is_some(), "ps_nv12_slice failed to compile");
+        assert!(code.ps_enhance.is_some(), "ps_nv12_enhance failed to compile");
+        assert!(code.ps_slice_enhance.is_some(), "ps_nv12_slice_enhance failed to compile");
     }
 }

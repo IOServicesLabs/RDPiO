@@ -12,6 +12,8 @@
 //! (encode→decode is the identity); exact wire-compatibility with a server is
 //! confirmed on a real RemoteFX host. Experimental and off by default.
 
+use wide::i32x8;
+
 /// A tile is always 64×64 samples.
 pub const TILE: usize = 64;
 const TILE_AREA: usize = TILE * TILE;
@@ -31,45 +33,82 @@ const UP_GR: u32 = 4;
 const DN_GR: u32 = 6;
 const UQ_GR: u32 = 3;
 
-/// Big-endian bit reader over the entropy stream (MSB first).
+/// 64-bit MSB-first bit reader over the entropy stream (uses `leading_ones` +
+/// unaligned 8-byte loads instead of per-bit division/modulo).
 struct BitReader<'a> {
     data: &'a [u8],
     /// Absolute bit position from the start.
     pos: usize,
+    total_bits: usize,
 }
 
 impl<'a> BitReader<'a> {
+    #[inline]
     fn new(data: &'a [u8]) -> Self {
-        Self { data, pos: 0 }
+        Self { data, pos: 0, total_bits: data.len() * 8 }
     }
+    #[inline(always)]
     fn bits_left(&self) -> usize {
-        self.data.len() * 8 - self.pos.min(self.data.len() * 8)
+        self.total_bits.saturating_sub(self.pos)
+    }
+    /// Next up to 57 bits left-aligned in a `u64`, zero-padded past the end.
+    #[inline(always)]
+    fn word(&self) -> u64 {
+        let byte = self.pos >> 3;
+        let w = match self.data.get(byte..byte + 8) {
+            Some(b) => u64::from_be_bytes(b.try_into().unwrap()),
+            None => {
+                let mut b = [0u8; 8];
+                let tail = self.data.get(byte..).unwrap_or(&[]);
+                b[..tail.len()].copy_from_slice(tail);
+                u64::from_be_bytes(b)
+            }
+        };
+        w << (self.pos & 7)
     }
     /// Read one bit (0 past the end).
+    #[inline(always)]
     fn bit(&mut self) -> u32 {
-        if self.pos >= self.data.len() * 8 {
+        if self.pos >= self.total_bits {
             return 0;
         }
-        let byte = self.data[self.pos / 8];
-        let b = (byte >> (7 - (self.pos % 8))) & 1;
+        let b = (self.data[self.pos >> 3] >> (7 - (self.pos & 7))) & 1;
         self.pos += 1;
         b as u32
     }
-    /// Read `n` bits (MSB first) as an unsigned value.
+    /// Read `n` bits (0..=32, MSB first) as an unsigned value.
+    #[inline(always)]
     fn bits(&mut self, n: u32) -> u32 {
-        let mut v = 0u32;
-        for _ in 0..n {
-            v = (v << 1) | self.bit();
+        if n == 0 {
+            return 0;
         }
+        let v = (self.word() >> (64 - n)) as u32;
+        self.pos = (self.pos + n as usize).min(self.total_bits);
         v
     }
     /// Count consecutive 1-bits up to the next 0 (the 0 is consumed).
+    #[inline(always)]
     fn ones_run(&mut self) -> u32 {
-        let mut c = 0;
-        while self.bits_left() > 0 && self.bit() == 1 {
-            c += 1;
+        let mut total = 0u32;
+        loop {
+            let left = self.bits_left();
+            if left == 0 {
+                return total;
+            }
+            let avail = left.min(57) as u32;
+            let w = self.word();
+            let ones = w.leading_ones().min(avail);
+            total += ones;
+            self.pos += ones as usize;
+            if ones < avail {
+                // Consume the terminating 0-bit.
+                self.pos += 1;
+                return total;
+            }
+            if left <= 57 {
+                return total;
+            }
         }
-        c
     }
 }
 
@@ -124,39 +163,34 @@ fn zigzag(v: i32) -> u32 {
     }
 }
 
-/// Decode `count` coefficients with the RLGR entropy coder. Implements the
-/// adaptive run-length + Golomb-Rice scheme; `Rlgr3` differs only in how it
-/// codes the non-zero magnitudes after a run.
-pub fn rlgr_decode(data: &[u8], mode: RlgrMode, count: usize) -> Vec<i16> {
+/// Decode `count` coefficients with the RLGR entropy coder directly into
+/// caller-provided `dst` (which must be zero-initialized).
+fn rlgr_decode_into_i32(data: &[u8], mode: RlgrMode, dst: &mut [i32]) {
+    let count = dst.len();
     let mut r = BitReader::new(data);
-    let mut out = Vec::with_capacity(count);
+    let mut idx = 0usize;
     let mut k: u32 = 1;
     let mut kp: u32 = k << LSGR;
     let mut k1: u32 = 1;
     let mut k1p: u32 = k1 << LSGR;
 
-    while out.len() < count && r.bits_left() > 0 {
+    while idx < count && r.bits_left() > 0 {
         if k != 0 {
             // Run mode: each leading 1 means a full run of 2^k zeros.
             let runs = r.ones_run();
             let mut zeros = (runs as usize) << k;
             // Partial run: k low bits.
-            if k > 0 {
-                zeros += r.bits(k) as usize;
-            }
-            for _ in 0..zeros {
-                if out.len() < count {
-                    out.push(0);
-                }
-            }
+            zeros += r.bits(k) as usize;
+            // `dst` is already zeroed; just skip `zeros` slots!
+            idx = (idx + zeros).min(count);
             // One non-zero value follows (magnitude ≥ 1), GR-coded then signed.
-            if out.len() < count {
+            if idx < count {
                 let mag = gr_decode(&mut r, &mut k1, &mut k1p, mode) + 1;
                 let sign = r.bit();
                 let v = if sign != 0 { -(mag as i32) } else { mag as i32 };
-                out.push(v.clamp(i16::MIN as i32, i16::MAX as i32) as i16);
+                dst[idx] = v.clamp(i16::MIN as i32, i16::MAX as i32);
+                idx += 1;
             }
-            // Adapt k downward when runs were short, upward when long.
             if runs == 0 {
                 kp = kp.saturating_sub(DN_GR);
             } else {
@@ -164,9 +198,9 @@ pub fn rlgr_decode(data: &[u8], mode: RlgrMode, count: usize) -> Vec<i16> {
             }
             k = kp >> LSGR;
         } else {
-            // GR mode (k == 0): code each coefficient directly.
             let n = gr_decode(&mut r, &mut k1, &mut k1p, mode);
-            out.push(unzigzag(n).clamp(i16::MIN as i32, i16::MAX as i32) as i16);
+            dst[idx] = unzigzag(n).clamp(i16::MIN as i32, i16::MAX as i32);
+            idx += 1;
             if n == 0 {
                 kp += UP_GR;
             } else {
@@ -175,8 +209,15 @@ pub fn rlgr_decode(data: &[u8], mode: RlgrMode, count: usize) -> Vec<i16> {
             k = kp >> LSGR;
         }
     }
-    out.resize(count, 0);
-    out
+}
+
+/// Decode `count` coefficients with the RLGR entropy coder. Implements the
+/// adaptive run-length + Golomb-Rice scheme; `Rlgr3` differs only in how it
+/// codes the non-zero magnitudes after a run.
+pub fn rlgr_decode(data: &[u8], mode: RlgrMode, count: usize) -> Vec<i16> {
+    let mut tmp = vec![0i32; count];
+    rlgr_decode_into_i32(data, mode, &mut tmp);
+    tmp.into_iter().map(|v| v as i16).collect()
 }
 
 /// Golomb-Rice decode of a non-negative value with adaptive parameter `k1`.
@@ -309,50 +350,73 @@ fn idwt_1d(buf: &mut [i32], n: usize, tmp: &mut [i32]) {
 }
 
 /// Full 3-level 2D inverse DWT of a 64×64 coefficient tile, in place.
+/// Column pass runs row-major 8 columns at a time using `i32x8` (AVX2).
 pub fn inverse_dwt(coeffs: &mut [i32; TILE_AREA]) {
-    let mut col = [0i32; TILE];
     let mut tmp = [0i32; TILE];
-    // From the coarsest level up: sizes 16, 32, 64.
+    let mut col_tmp = [i32x8::ZERO; TILE];
+    let twos = i32x8::splat(2);
+    // From the coarsest level up: sizes 16, 32, 64 (all multiples of 8).
     for &size in &[16usize, 32, 64] {
         // Rows.
         for y in 0..size {
             let row = &mut coeffs[y * TILE..y * TILE + size];
             idwt_1d(row, size, &mut tmp[..size]);
         }
-        // Columns.
-        for x in 0..size {
-            for y in 0..size {
-                col[y] = coeffs[y * TILE + x];
+        // Columns (8 contiguous columns at a time — cache-line sequential + AVX2).
+        let half = size / 2;
+        for x in (0..size).step_by(8) {
+            #[inline(always)]
+            fn ld8(c: &[i32; TILE_AREA], y: usize, x: usize) -> i32x8 {
+                let o = y * TILE + x;
+                i32x8::new([c[o], c[o + 1], c[o + 2], c[o + 3], c[o + 4], c[o + 5], c[o + 6], c[o + 7]])
             }
-            idwt_1d(&mut col[..size], size, &mut tmp[..size]);
+            for i in 0..half {
+                let hl = if i > 0 { ld8(coeffs, half + i - 1, x) } else { ld8(coeffs, half, x) };
+                let hr = ld8(coeffs, half + i, x);
+                col_tmp[2 * i] = ld8(coeffs, i, x) - ((hl + hr + twos) >> 2);
+            }
+            for i in 0..half {
+                let el = col_tmp[2 * i];
+                let er = if i + 1 < half { col_tmp[2 * i + 2] } else { el };
+                col_tmp[2 * i + 1] = ld8(coeffs, half + i, x) + ((el + er) >> 1);
+            }
             for y in 0..size {
-                coeffs[y * TILE + x] = col[y];
+                let a = col_tmp[y].to_array();
+                coeffs[y * TILE + x..y * TILE + x + 8].copy_from_slice(&a);
             }
         }
     }
 }
 
-#[inline]
-fn clamp8(v: i32) -> u8 {
-    v.clamp(0, 255) as u8
-}
-
 /// Convert decoded Y/Cb/Cr tile planes to top-down RGBA8 (BT.601, the transform
-/// RemoteFX uses). Each plane is `TILE*TILE` samples centered as the codec
-/// leaves them (Y in 0..255, Cb/Cr around 0).
+/// RemoteFX uses). Vectorized 8 pixels at a time with `i32x8` (AVX2).
 pub fn ycbcr_tile_to_rgba(y: &[i32], cb: &[i32], cr: &[i32]) -> Vec<u8> {
     let mut out = vec![0u8; TILE_AREA * 4];
-    for i in 0..TILE_AREA {
-        let yy = y[i] + 128;
-        let u = cb[i];
-        let v = cr[i];
-        let r = yy + ((359 * v) >> 8);
-        let g = yy - ((88 * u) >> 8) - ((183 * v) >> 8);
-        let b = yy + ((454 * u) >> 8);
-        out[i * 4] = clamp8(r);
-        out[i * 4 + 1] = clamp8(g);
-        out[i * 4 + 2] = clamp8(b);
-        out[i * 4 + 3] = 0xFF;
+    let c128 = i32x8::splat(128);
+    let c359 = i32x8::splat(359);
+    let c88 = i32x8::splat(88);
+    let c183 = i32x8::splat(183);
+    let c454 = i32x8::splat(454);
+    let zero = i32x8::splat(0);
+    let max255 = i32x8::splat(255);
+    for i in (0..TILE_AREA).step_by(8) {
+        let yy = i32x8::new([y[i], y[i + 1], y[i + 2], y[i + 3], y[i + 4], y[i + 5], y[i + 6], y[i + 7]]) + c128;
+        let u = i32x8::new([cb[i], cb[i + 1], cb[i + 2], cb[i + 3], cb[i + 4], cb[i + 5], cb[i + 6], cb[i + 7]]);
+        let v = i32x8::new([cr[i], cr[i + 1], cr[i + 2], cr[i + 3], cr[i + 4], cr[i + 5], cr[i + 6], cr[i + 7]]);
+        let r_s: i32x8 = (c359 * v) >> 8;
+        let g_u: i32x8 = (c88 * u) >> 8;
+        let g_v: i32x8 = (c183 * v) >> 8;
+        let b_s: i32x8 = (c454 * u) >> 8;
+        let r = (yy + r_s).max(zero).min(max255);
+        let g = (yy - g_u - g_v).max(zero).min(max255);
+        let b = (yy + b_s).max(zero).min(max255);
+        let g_sh: i32x8 = g << 8;
+        let b_sh: i32x8 = b << 16;
+        let words = (r | g_sh | b_sh | i32x8::splat(0xFF00_0000_u32 as i32)).to_array();
+        let o = i * 4;
+        for (slot, &w) in out[o..o + 32].chunks_exact_mut(4).zip(words.iter()) {
+            slot.copy_from_slice(&w.to_le_bytes());
+        }
     }
     out
 }
@@ -369,11 +433,8 @@ pub fn decode_tile(
     mode: RlgrMode,
 ) -> Vec<u8> {
     let plane = |data: &[u8], q: &[u8; 10]| -> [i32; TILE_AREA] {
-        let coeffs16 = rlgr_decode(data, mode, TILE_AREA);
         let mut c = [0i32; TILE_AREA];
-        for (i, v) in coeffs16.iter().enumerate() {
-            c[i] = *v as i32;
-        }
+        rlgr_decode_into_i32(data, mode, &mut c);
         dequantize(&mut c, q);
         inverse_dwt(&mut c);
         c

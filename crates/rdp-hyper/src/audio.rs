@@ -33,8 +33,22 @@ pub struct AudioPacket {
 }
 
 impl AudioPacket {
+    /// Zero-allocation serialization into a reusable buffer `o`.
+    pub fn write_into(seq: u32, channels: u8, capture_us: u64, frames: &[&[u8]], o: &mut Vec<u8>) {
+        o.clear();
+        o.reserve(14 + frames.iter().map(|f| f.len() + 2).sum::<usize>());
+        o.extend_from_slice(&seq.to_le_bytes());
+        o.push(channels);
+        o.extend_from_slice(&capture_us.to_le_bytes());
+        o.push(frames.len() as u8);
+        for f in frames {
+            o.extend_from_slice(&(f.len() as u16).to_le_bytes());
+            o.extend_from_slice(f);
+        }
+    }
+
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut o = Vec::with_capacity(16 + self.frames.iter().map(|f| f.len() + 2).sum::<usize>());
+        let mut o = Vec::with_capacity(14 + self.frames.iter().map(|f| f.len() + 2).sum::<usize>());
         o.extend_from_slice(&self.seq.to_le_bytes());
         o.push(self.channels);
         o.extend_from_slice(&self.capture_us.to_le_bytes());
@@ -47,20 +61,58 @@ impl AudioPacket {
     }
 
     pub fn parse(b: &[u8]) -> Option<Self> {
+        let r = AudioPacketRef::parse(b)?;
+        Some(Self {
+            seq: r.seq,
+            channels: r.channels,
+            capture_us: r.capture_us,
+            frames: r.frames().iter().map(|f| f.to_vec()).collect(),
+        })
+    }
+}
+
+/// Zero-copy borrowed view of an [`AudioPacket`] parsed directly out of a
+/// receive buffer (up to 8 frames on the stack — zero heap allocations).
+pub struct AudioPacketRef<'a> {
+    pub seq: u32,
+    pub channels: u8,
+    pub capture_us: u64,
+    frames: [&'a [u8]; 8],
+    count: usize,
+}
+
+impl<'a> AudioPacketRef<'a> {
+    pub fn parse(b: &'a [u8]) -> Option<Self> {
         let seq = u32::from_le_bytes(b.get(0..4)?.try_into().ok()?);
         let channels = *b.get(4)?;
         let capture_us = u64::from_le_bytes(b.get(5..13)?.try_into().ok()?);
         let count = *b.get(13)? as usize;
+        if count == 0 || count > 8 {
+            return None;
+        }
         let mut pos = 14;
-        let mut frames = Vec::with_capacity(count);
-        for _ in 0..count {
+        let mut frames: [&'a [u8]; 8] = [&[]; 8];
+        for slot in frames.iter_mut().take(count) {
             let len = u16::from_le_bytes(b.get(pos..pos + 2)?.try_into().ok()?) as usize;
             pos += 2;
-            frames.push(b.get(pos..pos + len)?.to_vec());
+            *slot = b.get(pos..pos + len)?;
             pos += len;
         }
-        (count > 0).then_some(Self { seq, channels, capture_us, frames })
+        Some(Self { seq, channels, capture_us, frames, count })
     }
+
+    pub fn frames(&self) -> &[&'a [u8]] {
+        &self.frames[..self.count]
+    }
+}
+
+/// Zero-copy borrowed equivalent of [`Decode`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecodeRef<'a> {
+    Frame(&'a [u8]),
+    Conceal,
+    Fec(&'a [u8]),
+    Restart,
 }
 
 /// The path's audio packet loss (%) for a sender's Opus in-band FEC, from a
@@ -122,6 +174,42 @@ impl Sequencer {
     /// Use the in-band FEC Opus frames carry (when the sender codes it).
     pub fn set_fec(&mut self, on: bool) {
         self.fec = on;
+    }
+
+    /// Zero-copy [`Self::push`]: feeds borrowed slices directly into `emit`
+    /// without allocating a `Vec<Decode>` or cloning Opus frames.
+    pub fn push_ref<'a>(&mut self, p: &AudioPacketRef<'a>, mut emit: impl FnMut(DecodeRef<'a>)) {
+        let frames = p.frames();
+        let n = frames.len() as u32;
+        let first = p.seq.wrapping_sub(n - 1);
+        let mut next = self.next.unwrap_or(first);
+        let ahead = p.seq.wrapping_sub(next) as i32;
+        if ahead < -RESTART_BEHIND && p.capture_us > self.newest_capture_us {
+            emit(DecodeRef::Restart);
+            next = first;
+        } else if ahead < 0 {
+            return;
+        } else if self.next.is_some() && ahead > 0 {
+            self.lost_packets = self.lost_packets.saturating_add((ahead as u32).min(50));
+        }
+        let gap = first.wrapping_sub(next) as i32;
+        if gap > 0 {
+            let fec = self.fec as u32;
+            for _ in 0..(gap as u32 - fec).min(MAX_CONCEAL) {
+                emit(DecodeRef::Conceal);
+            }
+            if self.fec {
+                emit(DecodeRef::Fec(frames[0]));
+            }
+        }
+        for (i, &f) in frames.iter().enumerate() {
+            let seq = first.wrapping_add(i as u32);
+            if seq.wrapping_sub(next) as i32 >= 0 {
+                emit(DecodeRef::Frame(f));
+            }
+        }
+        self.next = Some(p.seq.wrapping_add(1));
+        self.newest_capture_us = self.newest_capture_us.max(p.capture_us);
     }
 
     /// Frames to decode, in order, for one received packet.

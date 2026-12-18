@@ -32,7 +32,7 @@ pub const HELLO: &[u8] = b"rdpio bulk hello 1";
 /// Largest record opened (a 1 MB file chunk and its header, with room).
 pub const MAX_RECORD: usize = 4 * 1024 * 1024;
 
-const TAG_LEN: usize = 16;
+pub const TAG_LEN: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Dir {
@@ -89,9 +89,9 @@ impl Sealer {
         if plain.len() + TAG_LEN > MAX_RECORD {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "record too big"));
         }
-        // Built once in the reused buffer and sealed where it lies: a 1 MB
-        // record is one copy of the plaintext, not three and two allocations.
+        let total = 4 + plain.len() + TAG_LEN;
         self.buf.clear();
+        self.buf.reserve(total);
         self.buf.extend_from_slice(&((plain.len() + TAG_LEN) as u32).to_le_bytes());
         self.buf.extend_from_slice(plain);
         let tag = self
@@ -101,6 +101,44 @@ impl Sealer {
         self.counter += 1;
         self.buf.extend_from_slice(tag.as_ref());
         w.write_all(&self.buf)
+    }
+
+    /// Zero-copy [`Self::write`]: encrypts `plain` in-place and writes header,
+    /// ciphertext, and tag with vectored I/O (zero scratch-buffer copy).
+    pub fn write_in_place(&mut self, w: &mut impl Write, plain: &mut [u8]) -> io::Result<()> {
+        if plain.len() + TAG_LEN > MAX_RECORD {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "record too big"));
+        }
+        let hdr = ((plain.len() + TAG_LEN) as u32).to_le_bytes();
+        let tag = self
+            .key
+            .seal_in_place_separate_tag(nonce(self.dir, self.lane, self.counter), Aad::empty(), plain)
+            .map_err(|_| io::Error::other("seal"))?;
+        self.counter += 1;
+        let mut slices = [io::IoSlice::new(&hdr), io::IoSlice::new(plain), io::IoSlice::new(tag.as_ref())];
+        let mut bufs: &mut [io::IoSlice<'_>] = &mut slices;
+        while !bufs.is_empty() {
+            match w.write_vectored(bufs) {
+                Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "failed to write whole record")),
+                Ok(mut n) => {
+                    while !bufs.is_empty() && n >= bufs[0].len() {
+                        n -= bufs[0].len();
+                        bufs = &mut bufs[1..];
+                    }
+                    if !bufs.is_empty() && n > 0 {
+                        // Partial write inside one IoSlice: finish the rest with write_all.
+                        w.write_all(&bufs[0][n..])?;
+                        for s in &bufs[1..] {
+                            w.write_all(s)?;
+                        }
+                        break;
+                    }
+                }
+                Err(ref e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
     }
 }
 

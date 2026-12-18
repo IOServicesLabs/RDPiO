@@ -116,42 +116,69 @@ pub fn to_rgba(data: &[u8], width: u16, height: u16, bpp: u16, bottom_up: bool) 
     }
 
     let mut out = vec![0u8; w * h * 4];
-    for row in 0..h {
-        let src_row = if bottom_up { h - 1 - row } else { row };
-        for col in 0..w {
-            let si = (src_row * w + col) * bytes_per_pixel;
-            let (r, g, b) = match bpp {
-                32 => (data[si + 2], data[si + 1], data[si]), // BGRA -> RGB
-                24 => (data[si + 2], data[si + 1], data[si]), // BGR  -> RGB
-                16 => {
-                    let v = u16::from_le_bytes([data[si], data[si + 1]]);
+    let src_row_bytes = w * bytes_per_pixel;
+    let dst_row_bytes = w * 4;
+    match bpp {
+        32 => {
+            for row in 0..h {
+                let src_row = if bottom_up { h - 1 - row } else { row };
+                let srow = &data[src_row * src_row_bytes..(src_row + 1) * src_row_bytes];
+                let drow = &mut out[row * dst_row_bytes..(row + 1) * dst_row_bytes];
+                for (d, s) in drow.chunks_exact_mut(4).zip(srow.chunks_exact(4)) {
+                    d[0] = s[2];
+                    d[1] = s[1];
+                    d[2] = s[0];
+                    d[3] = 0xFF;
+                }
+            }
+        }
+        24 => {
+            for row in 0..h {
+                let src_row = if bottom_up { h - 1 - row } else { row };
+                let srow = &data[src_row * src_row_bytes..(src_row + 1) * src_row_bytes];
+                let drow = &mut out[row * dst_row_bytes..(row + 1) * dst_row_bytes];
+                for (d, s) in drow.chunks_exact_mut(4).zip(srow.chunks_exact(3)) {
+                    d[0] = s[2];
+                    d[1] = s[1];
+                    d[2] = s[0];
+                    d[3] = 0xFF;
+                }
+            }
+        }
+        16 => {
+            for row in 0..h {
+                let src_row = if bottom_up { h - 1 - row } else { row };
+                let srow = &data[src_row * src_row_bytes..(src_row + 1) * src_row_bytes];
+                let drow = &mut out[row * dst_row_bytes..(row + 1) * dst_row_bytes];
+                for (d, s) in drow.chunks_exact_mut(4).zip(srow.chunks_exact(2)) {
+                    let v = u16::from_le_bytes([s[0], s[1]]);
                     let r = ((v >> 11) & 0x1f) as u8;
                     let g = ((v >> 5) & 0x3f) as u8;
                     let b = (v & 0x1f) as u8;
-                    (
-                        (r << 3) | (r >> 2),
-                        (g << 2) | (g >> 4),
-                        (b << 3) | (b >> 2),
-                    )
+                    d[0] = (r << 3) | (r >> 2);
+                    d[1] = (g << 2) | (g >> 4);
+                    d[2] = (b << 3) | (b >> 2);
+                    d[3] = 0xFF;
                 }
-                _ => {
-                    // 15bpp RGB555
-                    let v = u16::from_le_bytes([data[si], data[si + 1]]);
+            }
+        }
+        _ => {
+            // 15bpp RGB555
+            for row in 0..h {
+                let src_row = if bottom_up { h - 1 - row } else { row };
+                let srow = &data[src_row * src_row_bytes..(src_row + 1) * src_row_bytes];
+                let drow = &mut out[row * dst_row_bytes..(row + 1) * dst_row_bytes];
+                for (d, s) in drow.chunks_exact_mut(4).zip(srow.chunks_exact(2)) {
+                    let v = u16::from_le_bytes([s[0], s[1]]);
                     let r = ((v >> 10) & 0x1f) as u8;
                     let g = ((v >> 5) & 0x1f) as u8;
                     let b = (v & 0x1f) as u8;
-                    (
-                        (r << 3) | (r >> 2),
-                        (g << 3) | (g >> 2),
-                        (b << 3) | (b >> 2),
-                    )
+                    d[0] = (r << 3) | (r >> 2);
+                    d[1] = (g << 3) | (g >> 2);
+                    d[2] = (b << 3) | (b >> 2);
+                    d[3] = 0xFF;
                 }
-            };
-            let di = (row * w + col) * 4;
-            out[di] = r;
-            out[di + 1] = g;
-            out[di + 2] = b;
-            out[di + 3] = 0xFF;
+            }
         }
     }
     Some(out)
@@ -341,9 +368,9 @@ pub fn decompress_interleaved(src: &[u8], width: u16, height: u16, bpp: u16) -> 
     let mut dst = vec![0u8; total];
     let mut d = 0usize;
     let mut s = 0usize;
-    let mut fg = vec![0xFFu8; p]; // foreground pel, initialised to white
-    let white = vec![0xFFu8; p];
-    let black = vec![0x00u8; p];
+    let mut fg = [0xFFu8; 4]; // foreground pel, initialised to white (stack-only)
+    let white = [0xFFu8; 4];
+    let black = [0x00u8; 4];
     let mut prev_bg = false;
 
     while s < src.len() {
@@ -356,11 +383,26 @@ pub fn decompress_interleaved(src: &[u8], width: u16, height: u16, bpp: u16) -> 
                 // pixel that the compressor omitted (it would otherwise merge
                 // them); re-insert it and shorten the run by one.
                 if prev_bg {
-                    write_fg(&mut dst, &mut d, row_delta, p, &fg)?;
+                    write_fg(&mut dst, &mut d, row_delta, p, &fg[..p])?;
                     run = run.saturating_sub(1);
                 }
-                for _ in 0..run {
-                    write_bg(&mut dst, &mut d, row_delta, p)?;
+                let bytes = run.checked_mul(p)?;
+                if d + bytes > dst.len() {
+                    return None;
+                }
+                // First scanline is already zeroed; subsequent scanlines copy from `d - row_delta`
+                // in chunks of at most `row_delta` (respecting vertical propagation across rows).
+                let mut rem = bytes;
+                if d < row_delta {
+                    let first_line = rem.min(row_delta - d);
+                    d += first_line;
+                    rem -= first_line;
+                }
+                while rem > 0 {
+                    let chunk = rem.min(row_delta);
+                    dst.copy_within(d - row_delta..d - row_delta + chunk, d);
+                    d += chunk;
+                    rem -= chunk;
                 }
                 prev_bg = true;
                 continue;
@@ -369,36 +411,44 @@ pub fn decompress_interleaved(src: &[u8], width: u16, height: u16, bpp: u16) -> 
                 let (run, adv) = extract_run_length(code, src, s)?;
                 s += adv;
                 if matches!(code, C_LITE_SET_FG_FG_RUN | C_MEGA_SET_FG_RUN) {
-                    fg = src.get(s..s + p)?.to_vec();
+                    fg[..p].copy_from_slice(src.get(s..s + p)?);
                     s += p;
                 }
                 for _ in 0..run {
-                    write_fg(&mut dst, &mut d, row_delta, p, &fg)?;
+                    write_fg(&mut dst, &mut d, row_delta, p, &fg[..p])?;
                 }
             }
             C_COLOR_RUN | C_MEGA_COLOR_RUN => {
                 let (run, adv) = extract_run_length(code, src, s)?;
                 s += adv;
-                let color = src.get(s..s + p)?.to_vec();
+                let color = src.get(s..s + p)?;
                 s += p;
-                for _ in 0..run {
-                    write_abs(&mut dst, &mut d, p, &color)?;
+                let bytes = run.checked_mul(p)?;
+                if d + bytes > dst.len() {
+                    return None;
                 }
+                for slot in dst[d..d + bytes].chunks_exact_mut(p) {
+                    slot.copy_from_slice(color);
+                }
+                d += bytes;
             }
             C_COLOR_IMAGE | C_MEGA_COLOR_IMAGE => {
                 let (run, adv) = extract_run_length(code, src, s)?;
                 s += adv;
-                for _ in 0..run {
-                    let px = src.get(s..s + p)?.to_vec();
-                    s += p;
-                    write_abs(&mut dst, &mut d, p, &px)?;
+                let bytes = run.checked_mul(p)?;
+                let slice = src.get(s..s + bytes)?;
+                if d + bytes > dst.len() {
+                    return None;
                 }
+                dst[d..d + bytes].copy_from_slice(slice);
+                s += bytes;
+                d += bytes;
             }
             C_FGBG_IMAGE | C_MEGA_FGBG_IMAGE | C_LITE_SET_FG_FGBG_IMAGE | C_MEGA_SET_FGBG_IMAGE => {
                 let (run, adv) = extract_run_length(code, src, s)?;
                 s += adv;
                 if matches!(code, C_LITE_SET_FG_FGBG_IMAGE | C_MEGA_SET_FGBG_IMAGE) {
-                    fg = src.get(s..s + p)?.to_vec();
+                    fg[..p].copy_from_slice(src.get(s..s + p)?);
                     s += p;
                 }
                 let mut remaining = run;
@@ -406,37 +456,39 @@ pub fn decompress_interleaved(src: &[u8], width: u16, height: u16, bpp: u16) -> 
                     let cbits = remaining.min(8);
                     let mask = *src.get(s)?;
                     s += 1;
-                    write_fgbg(&mut dst, &mut d, row_delta, p, &fg, mask, cbits)?;
+                    write_fgbg(&mut dst, &mut d, row_delta, p, &fg[..p], mask, cbits)?;
                     remaining -= cbits;
                 }
             }
             C_LITE_DITHERED_RUN | C_MEGA_DITHERED_RUN => {
                 let (run, adv) = extract_run_length(code, src, s)?;
                 s += adv;
-                let pel1 = src.get(s..s + p)?.to_vec();
-                s += p;
-                let pel2 = src.get(s..s + p)?.to_vec();
-                s += p;
-                for _ in 0..run {
-                    write_abs(&mut dst, &mut d, p, &pel1)?;
-                    write_abs(&mut dst, &mut d, p, &pel2)?;
+                let pair = src.get(s..s + 2 * p)?;
+                s += 2 * p;
+                let bytes = run.checked_mul(2 * p)?;
+                if d + bytes > dst.len() {
+                    return None;
                 }
+                for slot in dst[d..d + bytes].chunks_exact_mut(2 * p) {
+                    slot.copy_from_slice(pair);
+                }
+                d += bytes;
             }
             C_SPECIAL_FGBG_1 => {
                 s += 1;
-                write_fgbg(&mut dst, &mut d, row_delta, p, &fg, 0x03, 8)?;
+                write_fgbg(&mut dst, &mut d, row_delta, p, &fg[..p], 0x03, 8)?;
             }
             C_SPECIAL_FGBG_2 => {
                 s += 1;
-                write_fgbg(&mut dst, &mut d, row_delta, p, &fg, 0x05, 8)?;
+                write_fgbg(&mut dst, &mut d, row_delta, p, &fg[..p], 0x05, 8)?;
             }
             C_SPECIAL_WHITE => {
                 s += 1;
-                write_abs(&mut dst, &mut d, p, &white)?;
+                write_abs(&mut dst, &mut d, p, &white[..p])?;
             }
             C_SPECIAL_BLACK => {
                 s += 1;
-                write_abs(&mut dst, &mut d, p, &black)?;
+                write_abs(&mut dst, &mut d, p, &black[..p])?;
             }
             _ => return None,
         }

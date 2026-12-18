@@ -91,10 +91,14 @@ pub fn send_segments(socket: &UdpSocket, peer: SocketAddr, packets: &[u8], seg: 
         return Ok(true);
     }
     let err = unsafe { WSAGetLastError() };
-    if matches!(err, WSAEINVAL | WSAEOPNOTSUPP | WSAENOPROTOOPT | WSAEMSGSIZE) {
+    if matches!(err, WSAEINVAL | WSAEOPNOTSUPP | WSAENOPROTOOPT) {
         if SEND_OFFLOAD.swap(false, Ordering::Relaxed) {
             tracing::info!(code = err.0, "UDP segmentation offload unavailable; one datagram per send");
         }
+        return Ok(false);
+    }
+    if err == WSAEMSGSIZE {
+        // Transient oversized batch (e.g. smaller NIC/VPN MTU): fall back for this batch only.
         return Ok(false);
     }
     Err(io::Error::from_raw_os_error(err.0))
@@ -129,8 +133,20 @@ impl SendBatch {
     /// one that doesn't goes on its own, so the batch's datagrams stay
     /// equal-sized.
     pub fn push_with(&mut self, socket: &UdpSocket, peer: SocketAddr, len: usize, write: impl FnOnce(&mut Vec<u8>)) {
-        if !self.buf.is_empty() && (len != self.seg || self.peer != Some(peer) || self.buf.len() / self.seg >= MAX_SEGMENTS) {
-            self.flush(socket);
+        // Windows UDP_SEND_MSG_SIZE allows the final segment in a USO batch to
+        // be shorter than `seg`, so a frame's short trailing shard rides the
+        // same syscall instead of causing an extra send_to.
+        let mut flush_after = false;
+        if !self.buf.is_empty() {
+            let same_peer = self.peer == Some(peer);
+            let has_room = self.seg > 0 && self.buf.len() / self.seg < MAX_SEGMENTS;
+            if same_peer && has_room && len == self.seg {
+                // joins current batch
+            } else if same_peer && has_room && len > 0 && len < self.seg {
+                flush_after = true;
+            } else {
+                self.flush(socket);
+            }
         }
         if self.buf.is_empty() {
             (self.seg, self.peer) = (len, Some(peer));
@@ -141,6 +157,10 @@ impl SendBatch {
             let packet = self.buf.split_off(at);
             self.flush(socket);
             let _ = socket.send_to(&packet, peer);
+            return;
+        }
+        if flush_after {
+            self.flush(socket);
         }
     }
 

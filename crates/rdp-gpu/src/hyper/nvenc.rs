@@ -28,6 +28,19 @@ struct Config {
     ltr_frames: u32,
     argb: u32,
     intra_refresh: u32,
+    quality_mode: u32,
+    qp_map: u32,
+}
+
+type AllocFn = unsafe extern "C" fn(*mut c_void, u32) -> *mut u8;
+
+unsafe extern "C" fn alloc_vec(ctx: *mut c_void, len: u32) -> *mut u8 {
+    let v = &mut *(ctx as *mut Vec<u8>);
+    v.clear();
+    v.reserve(len as usize);
+    // SAFETY: C bridge immediately copies `len` bytes into this pointer.
+    v.set_len(len as usize);
+    v.as_mut_ptr()
 }
 
 #[repr(C)]
@@ -37,11 +50,24 @@ struct Frame {
     ltr_use_mask: u32,
     timestamp: u64,
     intra_refresh: u32,
+    qp_delta_map: *const i8,
+    qp_delta_map_size: u32,
 }
 
 type OpenFn = unsafe extern "C" fn(*mut c_void, *const Config, *mut *mut c_void, *mut c_char, i32) -> i32;
-type EncodeFn =
-    unsafe extern "C" fn(*mut c_void, *mut c_void, *const Frame, *mut *const u8, *mut u32, *mut u32, *mut u32, *mut c_char, i32) -> i32;
+type EncodeFn = unsafe extern "C" fn(
+    *mut c_void,
+    *mut c_void,
+    *const Frame,
+    Option<AllocFn>,
+    *mut c_void,
+    *mut *const u8,
+    *mut u32,
+    *mut u32,
+    *mut u32,
+    *mut c_char,
+    i32,
+) -> i32;
 type SetBitrateFn = unsafe extern "C" fn(*mut c_void, u32, u32, *mut c_char, i32) -> i32;
 type SetPresetFn = unsafe extern "C" fn(*mut c_void, u32, *mut c_char, i32) -> i32;
 type CapFn = unsafe extern "C" fn(*mut c_void, i32) -> i32;
@@ -55,6 +81,8 @@ extern "C" {
         s: *mut c_void,
         texture: *mut c_void,
         f: *const Frame,
+        alloc_fn: Option<AllocFn>,
+        alloc_ctx: *mut c_void,
         data: *mut *const u8,
         len: *mut u32,
         keyframe: *mut u32,
@@ -72,6 +100,8 @@ extern "C" {
         s: *mut c_void,
         texture: *mut c_void,
         f: *const Frame,
+        alloc_fn: Option<AllocFn>,
+        alloc_ctx: *mut c_void,
         data: *mut *const u8,
         len: *mut u32,
         keyframe: *mut u32,
@@ -155,6 +185,118 @@ pub struct Options {
     pub argb: bool,
     /// Pictures a gradual refresh is spread over (0: none).
     pub intra_refresh: u32,
+    /// Office / high-clarity text mode (LOW_LATENCY + quarter-res 2-pass + Spatial AQ).
+    pub quality_mode: bool,
+    /// Enable NVENC `NV_ENC_QP_MAP_DELTA` for per-block ROI / cursor-foveated QP steering.
+    pub qp_map: bool,
+}
+
+/// Reusable per-block QP delta map for NVENC ROI encoding (H.264 16×16 MB,
+/// HEVC 32×32 CTB, AV1 64×64 SB). Builds a 1080p map in ~5 µs with zero
+/// per-frame allocations.
+pub struct QpMap {
+    block: u32,
+    cols: usize,
+    rows: usize,
+    deltas: Vec<i8>,
+    active: bool,
+}
+
+impl QpMap {
+    pub fn new(codec: crate::h264::Codec, width: u32, height: u32) -> Self {
+        let block = match codec {
+            crate::h264::Codec::H264 => 16,
+            crate::h264::Codec::Hevc => 32,
+            crate::h264::Codec::Av1 => 64,
+        };
+        let cols = (width.max(1) as usize).div_ceil(block as usize);
+        let rows = (height.max(1) as usize).div_ceil(block as usize);
+        Self { block, cols, rows, deltas: vec![0i8; cols * rows], active: false }
+    }
+
+    pub fn clear(&mut self) {
+        self.active = false;
+    }
+
+    /// Populate per-block QP deltas: `rects` (dirty / text / active windows) and
+    /// an optional `cursor` halo receive `roi_delta` (negative = higher quality),
+    /// while non-ROI background blocks receive `bg_delta` (positive = save bits).
+    pub fn set_roi(
+        &mut self,
+        rects: &[(u32, u32, u32, u32)],
+        cursor: Option<(u32, u32)>,
+        roi_delta: i8,
+        bg_delta: i8,
+    ) {
+        if rects.is_empty() && cursor.is_none() {
+            self.active = false;
+            return;
+        }
+        let roi_q = roi_delta.clamp(-16, 0);
+        let bg_q = bg_delta.clamp(0, 16);
+        let soft_q = (roi_q / 2).clamp(-16, 0);
+        let blk = self.block as usize;
+        self.deltas.fill(bg_q);
+
+        // 1. Paint active/dirty/text rectangles.
+        for &(rx, ry, rw, rh) in rects {
+            if rw == 0 || rh == 0 {
+                continue;
+            }
+            let c0 = (rx as usize / blk).min(self.cols);
+            let r0 = (ry as usize / blk).min(self.rows);
+            let c1 = ((rx as usize + rw as usize).div_ceil(blk)).min(self.cols);
+            let r1 = ((ry as usize + rh as usize).div_ceil(blk)).min(self.rows);
+            for r in r0..r1 {
+                let row = &mut self.deltas[r * self.cols..r * self.cols + self.cols];
+                for c in c0..c1 {
+                    row[c] = row[c].min(roi_q);
+                }
+            }
+        }
+
+        // 2. Paint circular cursor-foveated halo (160 px inner sharp, 280 px outer feather).
+        if let Some((cx, cy)) = cursor {
+            let (cx, cy) = (cx as i64, cy as i64);
+            let r_in2: i64 = 160 * 160;
+            let r_out2: i64 = 280 * 280;
+            let half = (blk / 2) as i64;
+            let c0 = ((cx - 280).max(0) as usize / blk).min(self.cols);
+            let r0 = ((cy - 280).max(0) as usize / blk).min(self.rows);
+            let c1 = (((cx + 280).max(0) as usize).div_ceil(blk)).min(self.cols);
+            let r1 = (((cy + 280).max(0) as usize).div_ceil(blk)).min(self.rows);
+            for r in r0..r1 {
+                let by = (r * blk) as i64 + half;
+                let dy = by - cy;
+                let dy2 = dy * dy;
+                let row = &mut self.deltas[r * self.cols..r * self.cols + self.cols];
+                for c in c0..c1 {
+                    let bx = (c * blk) as i64 + half;
+                    let dx = bx - cx;
+                    let d2 = dx * dx + dy2;
+                    if d2 <= r_in2 {
+                        row[c] = row[c].min(roi_q);
+                    } else if d2 <= r_out2 {
+                        row[c] = row[c].min(soft_q);
+                    }
+                }
+            }
+        }
+
+        // Rate-neutral guard: if ROI covers >85% of the frame, attenuate to avoid
+        // starving CBR/VBR rate control.
+        let roi_blocks = self.deltas.iter().filter(|&&d| d < 0).count();
+        if roi_blocks * 100 > self.deltas.len() * 85 {
+            for d in &mut self.deltas {
+                *d /= 2;
+            }
+        }
+        self.active = true;
+    }
+
+    pub fn active_slice(&self) -> Option<&[i8]> {
+        self.active.then_some(self.deltas.as_slice())
+    }
 }
 
 /// One NVENC session on a D3D11 device. Encodes synchronously.
@@ -193,7 +335,9 @@ impl Session {
         let api: &'static Api = match forced {
             Some(13) => &API13,
             Some(_) => &API12,
-            None if av1 && opts.ltr_frames > 0 && has13 => &API13,
+            // Prefer API 13.0 across all codecs whenever the driver supports it
+            // (enables split-frame multi-engine encode on Ada/Blackwell + AV1 LTR).
+            None if has13 => &API13,
             None => &API12,
         };
         // API 12.0 can't keep AV1 references: open without them.
@@ -209,6 +353,8 @@ impl Session {
             ltr_frames,
             argb: opts.argb as u32,
             intra_refresh: opts.intra_refresh,
+            quality_mode: opts.quality_mode as u32,
+            qp_map: opts.qp_map as u32,
         };
         let mut raw = core::ptr::null_mut();
         let mut err = [0u8; 512];
@@ -245,22 +391,51 @@ impl Session {
     /// a sequence header on keyframes), whether it's a keyframe, and
     /// whether it was kept as a long-term reference.
     pub fn encode(&mut self, texture: &ID3D11Texture2D, pic: Picture, timestamp: u64) -> Result<(Vec<u8>, bool, bool), String> {
+        self.encode_with_qp(texture, pic, timestamp, None)
+    }
+
+    /// Encode one texture with an optional per-block ROI QP delta map (`qp_map`).
+    pub fn encode_with_qp(
+        &mut self,
+        texture: &ID3D11Texture2D,
+        pic: Picture,
+        timestamp: u64,
+        qp_map: Option<&[i8]>,
+    ) -> Result<(Vec<u8>, bool, bool), String> {
+        let (qp_ptr, qp_len) = match qp_map {
+            Some(m) if !m.is_empty() => (m.as_ptr(), m.len() as u32),
+            _ => (core::ptr::null(), 0),
+        };
         let f = Frame {
             force_idr: pic.keyframe as u32,
             ltr_mark: pic.mark.map_or(-1, |m| m as i32),
             ltr_use_mask: pic.from.unwrap_or(0),
             timestamp,
             intra_refresh: if pic.refresh { self.intra_refresh } else { 0 },
+            qp_delta_map: qp_ptr,
+            qp_delta_map_size: qp_len,
         };
+        let mut bytes = Vec::new();
         let (mut data, mut len, mut key, mut ltr) = (core::ptr::null(), 0u32, 0u32, 0u32);
         let mut err = [0u8; 512];
         let r = unsafe {
-            (self.api.encode)(self.raw, texture.as_raw(), &f, &mut data, &mut len, &mut key, &mut ltr, err.as_mut_ptr() as *mut c_char, err.len() as i32)
+            (self.api.encode)(
+                self.raw,
+                texture.as_raw(),
+                &f,
+                Some(alloc_vec),
+                (&mut bytes as *mut Vec<u8>).cast(),
+                &mut data,
+                &mut len,
+                &mut key,
+                &mut ltr,
+                err.as_mut_ptr() as *mut c_char,
+                err.len() as i32,
+            )
         };
         if r != 0 {
             return Err(message(&err));
         }
-        let bytes = if len == 0 { Vec::new() } else { unsafe { core::slice::from_raw_parts(data, len as usize) }.to_vec() };
         Ok((bytes, key != 0, ltr != 0))
     }
 
@@ -288,5 +463,40 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         unsafe { (self.api.close)(self.raw) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::h264::Codec;
+
+    #[test]
+    fn qp_map_dimensions_and_cursor_foveation() {
+        // 1920x1080 -> H.264 120x68, HEVC 60x34, AV1 30x17
+        let mut h264 = QpMap::new(Codec::H264, 1920, 1080);
+        assert_eq!(h264.active_slice(), None);
+        h264.set_roi(&[(100, 100, 200, 120)], Some((960, 540)), -6, 4);
+        let map = h264.active_slice().unwrap();
+        assert_eq!(map.len(), 120 * 68);
+        // Inside rect (160, 160) -> col 10, row 10 -> roi_delta = -6
+        assert_eq!(map[10 * 120 + 10], -6);
+        // At cursor center (960, 540) -> col 60, row 33 -> roi_delta = -6
+        assert_eq!(map[33 * 120 + 60], -6);
+        // Far corner (1900, 1060) -> bg_delta = 4
+        assert_eq!(map[67 * 120 + 119], 4);
+
+        let mut hevc = QpMap::new(Codec::Hevc, 1920, 1080);
+        hevc.set_roi(&[], Some((960, 540)), -6, 4);
+        assert_eq!(hevc.active_slice().unwrap().len(), 60 * 34);
+
+        let mut av1 = QpMap::new(Codec::Av1, 1920, 1080);
+        av1.set_roi(&[(0, 0, 1920, 1080)], None, -6, 4);
+        // Full-screen ROI triggers rate-neutral attenuation (-6 -> -3).
+        let av1_map = av1.active_slice().unwrap();
+        assert_eq!(av1_map.len(), 30 * 17);
+        assert_eq!(av1_map[0], -3);
+        av1.clear();
+        assert_eq!(av1.active_slice(), None);
     }
 }

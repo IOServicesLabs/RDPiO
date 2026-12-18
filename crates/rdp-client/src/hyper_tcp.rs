@@ -55,7 +55,7 @@ impl BulkTcp {
         }
         crate::hyper_link::bulk_moved();
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
-        let mut rec = Vec::with_capacity(8 + 32 + (1 << 20));
+        let mut rec = Vec::with_capacity(8 + 32 + (1 << 20) + rdp_hyper::bulk_tcp::TAG_LEN);
         rec.extend_from_slice(&seq.to_le_bytes());
         m.write_to(&mut rec);
         let (_, tx) = &self.lanes[seq as usize % width.clamp(1, self.lanes.len())];
@@ -138,8 +138,8 @@ fn start_with(conns: Vec<TcpStream>, key: [u8; KEY_LEN], ours: Dir, theirs: Dir,
         }
         let tcp = tcp.clone();
         std::thread::Builder::new().name("hyper-copy-tx".into()).spawn(move || {
-            for rec in rx {
-                if let Err(e) = sealer.write(&mut s, &rec) {
+            for mut rec in rx {
+                if let Err(e) = sealer.write_in_place(&mut s, &mut rec) {
                     if tcp.end() {
                         tracing::warn!(error = %e, "the copy stream broke: copies go over the link");
                     }

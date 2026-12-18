@@ -143,13 +143,16 @@ impl AutoRes {
         if self.office != Some(office) || self.current != current {
             self.below_since = None;
             self.above_since = None;
-            if self.office != Some(office) {
-                self.recent.clear();
-            }
+            self.recent.clear();
             self.office = Some(office);
             self.current = current;
         }
         if s.shown_fps < 1.0 || s.width == 0 || s.height == 0 || current == 0 {
+            return None;
+        }
+        // Just changed: the stream's size and bitrate are still settling after
+        // the encoder re-init — don't pollute `self.recent` with stale/dip samples.
+        if self.last_change.is_some_and(|t| s.now_s - t < SETTLE_S) {
             return None;
         }
         self.recent.push_back(s.received_bps.max(0.0));
@@ -186,10 +189,6 @@ impl AutoRes {
         let smallest = *steps.last().unwrap();
         let bpp_now = bpp_at(current);
         let changed_ok = self.last_change.is_none_or(|t| s.now_s - t >= CHANGE_EVERY_S);
-        // (Just changed: the stream's size and bitrate still the old ones.)
-        if self.last_change.is_some_and(|t| s.now_s - t < SETTLE_S) {
-            return None;
-        }
 
         // Down: behind with the bits short, and too few for this size.
         if short && current > smallest && bpp_now < down_bpp {
@@ -235,6 +234,7 @@ impl AutoRes {
         self.last_change = Some(now);
         self.below_since = None;
         self.above_since = None;
+        self.recent.clear();
         self.current = to;
         Decision { scale: to, from, budget_bps: budget, bpp, bpp_from, behind }
     }

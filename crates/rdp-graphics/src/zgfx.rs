@@ -239,20 +239,41 @@ impl Zgfx {
     /// Decompress one `RDP_SEGMENTED_DATA` blob (a full channel PDU payload) into
     /// the concatenated uncompressed bytes, or `None` if malformed.
     pub fn decompress(&mut self, src: &[u8]) -> Option<Vec<u8>> {
-        self.decompress_with(src, Self::decompress_segment)
+        let mut out = Vec::new();
+        self.decompress_into(src, &mut out)?;
+        Some(out)
     }
 
+    /// Zero-allocation-on-reuse [`Self::decompress`] into caller-owned `out`.
+    pub fn decompress_into(&mut self, src: &[u8], out: &mut Vec<u8>) -> Option<()> {
+        out.clear();
+        self.decompress_with_into(src, Self::decompress_segment, out)
+    }
+
+    #[cfg(test)]
     #[inline(always)]
     fn decompress_with(
         &mut self,
         src: &[u8],
         segment: fn(&mut Self, &[u8], &mut Vec<u8>) -> Option<()>,
     ) -> Option<Vec<u8>> {
-        let descriptor = *src.first()?;
         let mut out = Vec::new();
+        self.decompress_with_into(src, segment, &mut out)?;
+        Some(out)
+    }
+
+    #[inline(always)]
+    fn decompress_with_into(
+        &mut self,
+        src: &[u8],
+        segment: fn(&mut Self, &[u8], &mut Vec<u8>) -> Option<()>,
+        out: &mut Vec<u8>,
+    ) -> Option<()> {
+        let descriptor = *src.first()?;
         match descriptor {
             SEGMENTED_SINGLE => {
-                segment(self, &src[1..], &mut out)?;
+                out.reserve((src.len().saturating_mul(2)).min(MAX_SEGMENT_OUTPUT));
+                segment(self, &src[1..], out)?;
             }
             SEGMENTED_MULTIPART => {
                 // segmentCount(2) + uncompressedSize(4) + [segmentSize(4) + seg]...
@@ -260,6 +281,9 @@ impl Zgfx {
                 let uncompressed =
                     u32::from_le_bytes([*src.get(3)?, *src.get(4)?, *src.get(5)?, *src.get(6)?])
                         as usize;
+                // Cap upfront reservation to prevent OOM on corrupt headers while
+                // avoiding repeated Vec growth on real multipart frames.
+                out.reserve(uncompressed.min(count.saturating_mul(MAX_SEGMENT_OUTPUT)).min(16 * 1024 * 1024));
                 let mut off = 7;
                 for _ in 0..count {
                     let seg_size = u32::from_le_bytes([
@@ -271,7 +295,7 @@ impl Zgfx {
                     off += 4;
                     let seg = src.get(off..off + seg_size)?;
                     off += seg_size;
-                    segment(self, seg, &mut out)?;
+                    segment(self, seg, out)?;
                 }
                 if out.len() != uncompressed {
                     return None;
@@ -279,7 +303,7 @@ impl Zgfx {
             }
             _ => return None,
         }
-        Some(out)
+        Some(())
     }
 
     /// Append `src` to the ring history (used for literals runs / uncompressed
@@ -307,8 +331,13 @@ impl Zgfx {
         let first = n.min(HISTORY_SIZE - idx);
         self.history[idx..idx + first].copy_from_slice(&src[..first]);
         let rest = n - first;
-        self.history[..rest].copy_from_slice(&src[first..]);
-        self.history_index = (idx + n) % HISTORY_SIZE;
+        if rest > 0 {
+            self.history[..rest].copy_from_slice(&src[first..]);
+            self.history_index = rest;
+        } else {
+            let next = idx + n;
+            self.history_index = if next == HISTORY_SIZE { 0 } else { next };
+        }
     }
 
     /// Copy a `count`-byte match at `distance` from the history into `out`,
@@ -318,8 +347,13 @@ impl Zgfx {
             return;
         }
         let start = out.len();
-        let dist = (distance as usize) % HISTORY_SIZE;
-        let index = (self.history_index + HISTORY_SIZE - dist) % HISTORY_SIZE;
+        let d = distance as usize;
+        let dist = if d < HISTORY_SIZE { d } else { d % HISTORY_SIZE };
+        let index = if self.history_index >= dist {
+            self.history_index - dist
+        } else {
+            self.history_index + HISTORY_SIZE - dist
+        };
         // First chunk: up to `distance` bytes straight from history — at most
         // two contiguous runs around the ring wrap.
         let first = count.min(dist);

@@ -54,6 +54,7 @@ pub const ADVERTISED_CAPS: &[(u32, u32)] = CAPS_FULL;
 pub struct GfxPipeline {
     zgfx: Zgfx,
     caps: Vec<(u32, u32)>,
+    scratch: Vec<u8>,
 }
 
 impl Default for GfxPipeline {
@@ -73,15 +74,16 @@ impl GfxPipeline {
         Self {
             zgfx: Zgfx::default(),
             caps,
+            scratch: Vec::with_capacity(65_536),
         }
     }
 
     /// Decompress a graphics-channel message and parse the EGFX commands it
     /// carries. Returns `None` if ZGFX decompression fails.
     pub fn process(&mut self, channel_message: &[u8]) -> Option<Vec<GfxCommand>> {
-        let decompressed = self.zgfx.decompress(channel_message)?;
-        dump_gfx_payload(&decompressed);
-        Some(gfx::parse_commands(&decompressed))
+        self.zgfx.decompress_into(channel_message, &mut self.scratch)?;
+        dump_gfx_payload(&self.scratch);
+        Some(gfx::parse_commands(&self.scratch))
     }
 
     /// The client `RDPGFX_CAPS_ADVERTISE_PDU` to send right after the graphics

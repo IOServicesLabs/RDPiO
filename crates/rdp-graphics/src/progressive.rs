@@ -26,7 +26,7 @@
 pub use crate::rfx::TILE;
 
 use crate::pool::BufferPool;
-use wide::i64x2;
+use wide::{i32x8, i64x4, CmpLt};
 
 /// Every component buffer is a fixed 64×64 = 4096 coefficient plane.
 const COEFFS: usize = 4096;
@@ -544,25 +544,57 @@ fn dwt_block(buf: &mut [i16], base: usize, idwt: &mut [i16], sw: usize) {
         idwt[h_dst + x + 1] = clampi16(((buf[hh + n] as i32) << 1) + idwt[h_dst + x] as i32);
     }
 
-    // Vertical: (L,H) from idwt -> buf, results stored back in the original buffer.
-    for x in 0..total {
-        let l = x;
-        let h = x + sw * total;
+    // Vertical: (L,H) from idwt -> buf, row-major in 8-column SIMD stripes
+    // (`total` is 16, 32, or 64 — always a multiple of 8, zero scalar tail).
+    let min16 = i32x8::splat(i16::MIN as i32);
+    let max16 = i32x8::splat(i16::MAX as i32);
+    let ones = i32x8::splat(1);
+    #[inline(always)]
+    fn load8(s: &[i16], off: usize) -> i32x8 {
+        i32x8::new([
+            s[off] as i32, s[off + 1] as i32, s[off + 2] as i32, s[off + 3] as i32,
+            s[off + 4] as i32, s[off + 5] as i32, s[off + 6] as i32, s[off + 7] as i32,
+        ])
+    }
+    #[inline(always)]
+    fn store8(dst: &mut [i16], off: usize, v: i32x8) {
+        let a = v.to_array();
+        dst[off] = a[0] as i16;
+        dst[off + 1] = a[1] as i16;
+        dst[off + 2] = a[2] as i16;
+        dst[off + 3] = a[3] as i16;
+        dst[off + 4] = a[4] as i16;
+        dst[off + 5] = a[5] as i16;
+        dst[off + 6] = a[6] as i16;
+        dst[off + 7] = a[7] as i16;
+    }
+    let h_base = sw * total;
+    for x in (0..total).step_by(8) {
+        let mut l = x;
+        let mut h = h_base + x;
         let mut dst = base + x;
-        buf[dst] = clampi16(idwt[l] as i32 - (((idwt[h] as i32) * 2 + 1) >> 1));
-        let (mut l, mut h) = (l, h);
+        let mut prev_h = load8(idwt, h);
+        let d0: i32x8 = (prev_h + prev_h + ones) >> 1;
+        let mut prev_even = (load8(idwt, l) - d0).max(min16).min(max16);
+        store8(buf, dst, prev_even);
         for _ in 1..sw {
             l += total;
             h += total;
-            let even = idwt[l] as i32 - ((idwt[h - total] as i32 + idwt[h] as i32 + 1) >> 1);
-            buf[dst + 2 * total] = clampi16(even);
-            let odd = ((idwt[h - total] as i32) << 1)
-                + (((buf[dst] as i32) + (buf[dst + 2 * total] as i32)) >> 1);
-            buf[dst + total] = clampi16(odd);
+            let cur_h = load8(idwt, h);
+            let dh: i32x8 = (prev_h + cur_h + ones) >> 1;
+            let cur_even = (load8(idwt, l) - dh).max(min16).min(max16);
+            store8(buf, dst + 2 * total, cur_even);
+            let sh: i32x8 = prev_h << 1;
+            let avg: i32x8 = (prev_even + cur_even) >> 1;
+            let odd = (sh + avg).max(min16).min(max16);
+            store8(buf, dst + total, odd);
             dst += 2 * total;
+            prev_even = cur_even;
+            prev_h = cur_h;
         }
-        let last = ((idwt[h] as i32) << 1) + (((buf[dst] as i32) * 2) >> 1);
-        buf[dst + total] = clampi16(last);
+        let sh: i32x8 = prev_h << 1;
+        let last = (sh + prev_even).max(min16).min(max16);
+        store8(buf, dst + total, last);
     }
 }
 
@@ -644,7 +676,7 @@ fn idwt_x(
 }
 
 /// Vertical lifting for the extrapolate DWT (`progressive_rfx_idwt_y`). Same
-/// formula as [`idwt_x`] but striding down columns.
+/// formula as [`idwt_x`], vectorized 8 columns at a time (row-major memory access).
 #[allow(clippy::too_many_arguments)]
 fn idwt_y(
     src: &[i16],
@@ -659,7 +691,93 @@ fn idwt_y(
     n_high: usize,
     n_dst: usize,
 ) {
-    for i in 0..n_dst {
+    let min16 = i32x8::splat(i16::MIN as i32);
+    let max16 = i32x8::splat(i16::MAX as i32);
+    let zero = i32x8::splat(0);
+    #[inline(always)]
+    fn div2_trunc(x: i32x8, zero: i32x8) -> i32x8 {
+        (x - x.cmp_lt(zero)) >> 1
+    }
+    #[inline(always)]
+    fn load8(s: &[i16], off: usize) -> i32x8 {
+        i32x8::new([
+            s[off] as i32, s[off + 1] as i32, s[off + 2] as i32, s[off + 3] as i32,
+            s[off + 4] as i32, s[off + 5] as i32, s[off + 6] as i32, s[off + 7] as i32,
+        ])
+    }
+    #[inline(always)]
+    fn store8(d: &mut [i16], off: usize, v: i32x8) {
+        let a = v.to_array();
+        d[off] = a[0] as i16;
+        d[off + 1] = a[1] as i16;
+        d[off + 2] = a[2] as i16;
+        d[off + 3] = a[3] as i16;
+        d[off + 4] = a[4] as i16;
+        d[off + 5] = a[5] as i16;
+        d[off + 6] = a[6] as i16;
+        d[off + 7] = a[7] as i16;
+    }
+
+    let mut i = 0usize;
+    while i + 8 <= n_dst {
+        let mut p_l = low_off + i;
+        let mut p_h = high_off + i;
+        let mut p_x = dst_off + i;
+        let mut h0 = load8(src, p_h);
+        p_h += high_step;
+        let mut l0 = load8(src, p_l);
+        p_l += low_step;
+        let mut x0 = (l0 - h0).max(min16).min(max16);
+        let mut x2 = x0;
+
+        for _ in 0..n_high.saturating_sub(1) {
+            let h1 = load8(src, p_h);
+            p_h += high_step;
+            l0 = load8(src, p_l);
+            p_l += low_step;
+            x2 = (l0 - div2_trunc(h0 + h1, zero)).max(min16).min(max16);
+            let h2: i32x8 = h0 << 1;
+            let x1 = (div2_trunc(x0 + x2, zero) + h2).max(min16).min(max16);
+            store8(dst, p_x, x0);
+            p_x += dst_step;
+            store8(dst, p_x, x1);
+            p_x += dst_step;
+            x0 = x2;
+            h0 = h1;
+        }
+
+        let h2: i32x8 = h0 << 1;
+        if n_low <= n_high + 1 {
+            if n_low <= n_high {
+                store8(dst, p_x, x2);
+                p_x += dst_step;
+                store8(dst, p_x, (x2 + h2).max(min16).min(max16));
+            } else {
+                l0 = load8(src, p_l);
+                x0 = (l0 - h0).max(min16).min(max16);
+                store8(dst, p_x, x2);
+                p_x += dst_step;
+                store8(dst, p_x, (div2_trunc(x0 + x2, zero) + h2).max(min16).min(max16));
+                p_x += dst_step;
+                store8(dst, p_x, x0);
+            }
+        } else {
+            l0 = load8(src, p_l);
+            p_l += low_step;
+            x0 = (l0 - div2_trunc(h0, zero)).max(min16).min(max16);
+            store8(dst, p_x, x2);
+            p_x += dst_step;
+            store8(dst, p_x, (div2_trunc(x0 + x2, zero) + h2).max(min16).min(max16));
+            p_x += dst_step;
+            store8(dst, p_x, x0);
+            p_x += dst_step;
+            l0 = load8(src, p_l);
+            store8(dst, p_x, div2_trunc(x0 + l0, zero).max(min16).min(max16));
+        }
+        i += 8;
+    }
+
+    for i in i..n_dst {
         let mut p_l = low_off + i;
         let mut p_h = high_off + i;
         let mut p_x = dst_off + i;
@@ -747,12 +865,23 @@ fn dwt_2d_extrapolate_decode(buf: &mut [i16], temp: &mut [i16]) {
 // ---------------------------------------------------------------------------
 
 /// In-place left shift of a sub-band by `shift` (`progressive_rfx_decode_block`).
+#[inline]
 fn dequant(buf: &mut [i16], shift: i32) {
     if shift <= 0 {
         return;
     }
-    for v in buf.iter_mut() {
-        *v = ((*v as i32) << shift) as i16;
+    let sh = shift as u32;
+    if sh >= 16 {
+        buf.fill(0);
+        return;
+    }
+    for chunk in buf.chunks_exact_mut(16) {
+        for v in chunk.iter_mut() {
+            *v = v.wrapping_shl(sh);
+        }
+    }
+    for v in buf.chunks_exact_mut(16).into_remainder() {
+        *v = v.wrapping_shl(sh);
     }
 }
 
@@ -770,52 +899,37 @@ fn differential_decode(buf: &mut [i16]) {
 /// byte order is R,G,B,A to match the rest of this crate's RGBA pipeline.
 fn ycbcr_to_rgba(y: &[i16], cb: &[i16], cr: &[i16], pool: &mut BufferPool) -> Vec<u8> {
     let n = TILE * TILE;
-    let mut out = pool.acquire(n * 4);
-    let clip = |v: i64| v.clamp(0, 255) as u8;
+    // Skip 16 KiB zero-fill on reuse: every output byte is written below.
+    let mut out = pool.acquire_reused(n * 4);
 
-    // SIMD 2-pixel chunks using 64-bit lanes to hold the intermediate scaled
-    // products without overflow.
+    // 4-pixel AVX2 `i64x4` (2x wider than `i64x2`, bit-identical 64-bit math).
+    let c_cr_r = i64x4::splat(91916);
+    let c_cb_g = i64x4::splat(22527);
+    let c_cr_g = i64x4::splat(46819);
+    let c_cb_b = i64x4::splat(115992);
+    let dc = i64x4::splat(4096);
     let mut i = 0usize;
-    while i + 2 <= n {
-        let yy = i64x2::new([y[i] as i64 + 4096, y[i + 1] as i64 + 4096]);
-        let cbv = i64x2::new([cb[i] as i64, cb[i + 1] as i64]);
-        let crv = i64x2::new([cr[i] as i64, cr[i + 1] as i64]);
-        let yf = yy << 16;
+    while i + 4 <= n {
+        let yy = i64x4::new([y[i] as i64, y[i + 1] as i64, y[i + 2] as i64, y[i + 3] as i64]) + dc;
+        let cbv = i64x4::new([cb[i] as i64, cb[i + 1] as i64, cb[i + 2] as i64, cb[i + 3] as i64]);
+        let crv = i64x4::new([cr[i] as i64, cr[i + 1] as i64, cr[i + 2] as i64, cr[i + 3] as i64]);
+        let yf: i64x4 = yy << 16;
 
-        let r: i64x2 = (crv * i64x2::splat(91916) + yf) >> 16 >> 5;
-        let g: i64x2 = (yf - cbv * i64x2::splat(22527) - crv * i64x2::splat(46819)) >> 16 >> 5;
-        let b: i64x2 = (cbv * i64x2::splat(115992) + yf) >> 16 >> 5;
+        let r: i64x4 = (crv * c_cr_r + yf) >> 21;
+        let g: i64x4 = (yf - cbv * c_cb_g - crv * c_cr_g) >> 21;
+        let b: i64x4 = (cbv * c_cb_b + yf) >> 21;
 
-        let [r0, r1] = r.to_array();
-        let [g0, g1] = g.to_array();
-        let [b0, b1] = b.to_array();
-        let r0 = r0.clamp(0, 255);
-        let r1 = r1.clamp(0, 255);
-        let g0 = g0.clamp(0, 255);
-        let g1 = g1.clamp(0, 255);
-        let b0 = b0.clamp(0, 255);
-        let b1 = b1.clamp(0, 255);
-
+        let ra = r.to_array();
+        let ga = g.to_array();
+        let ba = b.to_array();
         let o = i * 4;
-        out[o..o + 8].copy_from_slice(&[
-            r0 as u8, g0 as u8, b0 as u8, 0xFF, r1 as u8, g1 as u8, b1 as u8, 0xFF,
+        out[o..o + 16].copy_from_slice(&[
+            ra[0].clamp(0, 255) as u8, ga[0].clamp(0, 255) as u8, ba[0].clamp(0, 255) as u8, 0xFF,
+            ra[1].clamp(0, 255) as u8, ga[1].clamp(0, 255) as u8, ba[1].clamp(0, 255) as u8, 0xFF,
+            ra[2].clamp(0, 255) as u8, ga[2].clamp(0, 255) as u8, ba[2].clamp(0, 255) as u8, 0xFF,
+            ra[3].clamp(0, 255) as u8, ga[3].clamp(0, 255) as u8, ba[3].clamp(0, 255) as u8, 0xFF,
         ]);
-        i += 2;
-    }
-    // Scalar tail (or odd final pixel).
-    while i < n {
-        let yf = ((y[i] as i64) + 4096) << 16;
-        let cbv = cb[i] as i64;
-        let crv = cr[i] as i64;
-        let r = ((crv * 91916 + yf) >> 16) >> 5;
-        let g = ((yf - cbv * 22527 - crv * 46819) >> 16) >> 5;
-        let b = ((cbv * 115992 + yf) >> 16) >> 5;
-        let o = i * 4;
-        out[o] = clip(r);
-        out[o + 1] = clip(g);
-        out[o + 2] = clip(b);
-        out[o + 3] = 0xFF;
-        i += 1;
+        i += 4;
     }
     out
 }
@@ -837,9 +951,12 @@ fn decode_component(
     extrapolate: bool,
     perf: &mut PerfTotals,
 ) {
-    let t0 = std::time::Instant::now();
+    let timing = tracing::enabled!(target: "prog", tracing::Level::DEBUG);
+    let t0 = timing.then(std::time::Instant::now);
     rlgr_decode(RlgrMode::Rlgr1, data, &mut buffer[..COEFFS]);
-    perf.rlgr += t0.elapsed();
+    if let Some(t0) = t0 {
+        perf.rlgr += t0.elapsed();
+    }
     sign[..COEFFS].copy_from_slice(&buffer[..COEFFS]);
 
     if !extrapolate {
@@ -882,13 +999,15 @@ fn decode_component(
         current[..COEFFS].copy_from_slice(&buffer[..COEFFS]);
     }
 
-    let t1 = std::time::Instant::now();
+    let t1 = timing.then(std::time::Instant::now);
     if extrapolate {
         dwt_2d_extrapolate_decode(buffer, temp);
     } else {
         dwt_2d_decode(buffer, temp);
     }
-    perf.dwt += t1.elapsed();
+    if let Some(t1) = t1 {
+        perf.dwt += t1.elapsed();
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1031,7 +1150,8 @@ fn upgrade_component(
     extrapolate: bool,
     perf: &mut PerfTotals,
 ) {
-    let t0 = std::time::Instant::now();
+    let timing = tracing::enabled!(target: "prog", tracing::Level::DEBUG);
+    let t0 = timing.then(std::time::Instant::now);
     let mut state = UpgradeState {
         srl: BitStream::new(srl_data),
         raw: BitStream::new(raw_data),
@@ -1071,17 +1191,21 @@ fn upgrade_component(
         num_bits.ll3 as u32,
     );
 
-    perf.upgrade += t0.elapsed();
+    if let Some(t0) = t0 {
+        perf.upgrade += t0.elapsed();
+    }
 
     // reverse: buffer = current, then inverse DWT.
-    let t1 = std::time::Instant::now();
+    let t1 = timing.then(std::time::Instant::now);
     buffer[..COEFFS].copy_from_slice(&current[..COEFFS]);
     if extrapolate {
         dwt_2d_extrapolate_decode(buffer, temp);
     } else {
         dwt_2d_decode(buffer, temp);
     }
-    perf.dwt += t1.elapsed();
+    if let Some(t1) = t1 {
+        perf.dwt += t1.elapsed();
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1139,7 +1263,14 @@ struct RegionRect {
 /// Emit `rgba` (a full 64×64 tile at `(x, y)`) clipped to the region rects. With
 /// no rects (defensive; the spec always sends them) the tile passes through
 /// whole. A tile fully inside one rect moves the buffer without copying.
-fn emit_clipped(out: &mut Vec<ProgressiveTile>, x: u32, y: u32, rgba: Vec<u8>, rects: &[RegionRect]) {
+fn emit_clipped(
+    out: &mut Vec<ProgressiveTile>,
+    x: u32,
+    y: u32,
+    rgba: Vec<u8>,
+    rects: &[RegionRect],
+    pool: &mut BufferPool,
+) {
     let t = TILE as u32;
     if rects.is_empty() {
         out.push(ProgressiveTile { x, y, w: t, h: t, rgba });
@@ -1177,6 +1308,8 @@ fn emit_clipped(out: &mut Vec<ProgressiveTile>, x: u32, y: u32, rgba: Vec<u8>, r
             rgba: crop,
         });
     }
+    // Recycle the full 16 KiB tile buffer when clipped instead of freeing it.
+    pool.release(rgba);
 }
 
 /// Tile-mix counters for one [`ProgressiveDecoder::decode`] call. Also traced at
@@ -1699,6 +1832,7 @@ impl ProgressiveDecoder {
                     y_idx as u32 * TILE as u32,
                     rgba,
                     rects,
+                    &mut self.pool,
                 );
             }
         }
@@ -1807,13 +1941,16 @@ fn decode_slot(
             }
         }
     }
-    let t0 = std::time::Instant::now();
+    let timing = tracing::enabled!(target: "prog", tracing::Level::DEBUG);
+    let t0 = timing.then(std::time::Instant::now);
     slot.rgba = Some(ycbcr_to_rgba(&planes[0],
         &planes[1],
         &planes[2],
         pool,
     ));
-    perf.ycbcr += t0.elapsed();
+    if let Some(t0) = t0 {
+        perf.ycbcr += t0.elapsed();
+    }
     perf.tiles += 1;
 }
 

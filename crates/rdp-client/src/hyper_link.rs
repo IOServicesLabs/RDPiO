@@ -140,7 +140,8 @@ impl ReliableLink {
         std::thread::Builder::new()
             .name("hyper-reliable".into())
             .spawn(move || {
-                let mut out = Vec::new();
+                let mut out: Vec<Vec<u8>> = Vec::new();
+                let mut spare: Vec<Vec<u8>> = Vec::new();
                 let mut st = link.state.lock().unwrap();
                 while !stop.load(Ordering::Relaxed) {
                     let now = Instant::now();
@@ -150,12 +151,24 @@ impl ReliableLink {
                         let lanes = &mut *st;
                         let (tx, rx) = (&mut lanes.tx[lane as usize], &mut lanes.rx[lane as usize]);
                         if let Some(a) = rx.ack(now) {
-                            out.push(framed(lane, &a));
+                            let mut b = spare.pop().unwrap_or_default();
+                            b.clear();
+                            b.reserve(1 + a.len());
+                            b.push(lane as u8);
+                            b.extend_from_slice(&a);
+                            out.push(b);
                         }
                         if let Some(at) = rx.ack_deadline() {
                             wait = wait.min(at.saturating_duration_since(now));
                         }
-                        out.extend(tx.poll(now).iter().map(|c| framed(lane, c)));
+                        tx.poll_with(now, |c| {
+                            let mut b = spare.pop().unwrap_or_default();
+                            b.clear();
+                            b.reserve(1 + c.len());
+                            b.push(lane as u8);
+                            b.extend_from_slice(c);
+                            out.push(b);
+                        });
                         if tx.backlog() > 0 {
                             wait = wait.min(TICK);
                             if lane == Lane::Bulk {
@@ -170,6 +183,9 @@ impl ReliableLink {
                     drop(st);
                     for b in out.drain(..) {
                         send(&b);
+                        if spare.len() < 128 {
+                            spare.push(b);
+                        }
                     }
                     st = link.state.lock().unwrap();
                 }

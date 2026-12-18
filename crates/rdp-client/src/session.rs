@@ -2096,78 +2096,107 @@ pub trait GfxRenderer {
     fn render(&mut self, command: &rdp_pdu::gfx::GfxCommand) -> Vec<GfxBlit>;
 }
 
-/// Pop one complete TPKT PDU off the front of `buf`, if a whole one is present.
-/// Returns `Ok(None)` when more bytes are still needed. Bytes are only removed
-/// once a full PDU is available, so a caller can accumulate across reads.
+/// Cursor-based reusable TPKT receive buffer: reads 64 KiB directly without
+/// per-poll zero-fill (`resize`) and pops whole PDUs in O(1) without O(N²)
+/// `split_off` copies when multiple PDUs arrive in one read.
 #[cfg(any(windows, target_os = "android"))]
-fn take_buffered_tpkt(buf: &mut Vec<u8>) -> std::io::Result<Option<Vec<u8>>> {
-    use rdp_pdu::x224::{read_tpkt_len, TPKT_HEADER_LEN};
-    if buf.len() < TPKT_HEADER_LEN {
-        return Ok(None);
-    }
-    let total = read_tpkt_len(&buf[..TPKT_HEADER_LEN])
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
-    if total < TPKT_HEADER_LEN {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "TPKT length smaller than its header",
-        ));
-    }
-    if buf.len() < total {
-        return Ok(None);
-    }
-    // Hand the accumulated buffer over as the PDU (no copy) and keep only the
-    // tail — usually empty or a small partial next PDU. The common one-PDU
-    // case is a pure pointer swap.
-    let rest = buf.split_off(total);
-    let pdu = std::mem::replace(buf, rest);
-    Ok(Some(pdu))
+pub(crate) struct TpktRxBuf {
+    buf: Vec<u8>,
+    head: usize,
+    tail: usize,
 }
 
-/// Read the next complete server PDU into `buf`, returning it — or `Ok(None)`
-/// when the socket's read timeout elapsed before a full PDU arrived. Unlike
-/// [`read_tpkt_pdu`], partial bytes are retained in `buf` across timeouts, so a
-/// timeout between TLS records (or mid-PDU) never corrupts framing. Requires a
-/// read timeout on the socket; without one it blocks like a plain read.
 #[cfg(any(windows, target_os = "android"))]
-fn poll_tpkt_pdu<R: Read>(stream: &mut R, buf: &mut Vec<u8>) -> std::io::Result<Option<Vec<u8>>> {
-    use std::io::ErrorKind;
-    loop {
-        if let Some(pdu) = take_buffered_tpkt(buf)? {
-            return Ok(Some(pdu));
+impl TpktRxBuf {
+    const READ_CHUNK: usize = 64 * 1024;
+
+    pub(crate) fn new() -> Self {
+        Self { buf: vec![0u8; Self::READ_CHUNK * 2], head: 0, tail: 0 }
+    }
+
+    /// Pop one complete TPKT PDU off the front of the buffer as a zero-copy slice.
+    pub(crate) fn take_buffered(&mut self) -> std::io::Result<Option<&[u8]>> {
+        use rdp_pdu::x224::{read_tpkt_len, TPKT_HEADER_LEN};
+        let avail = self.tail - self.head;
+        if avail < TPKT_HEADER_LEN {
+            return Ok(None);
         }
-        // 64 KiB per read: an 8 KiB buffer costs ~8x the syscalls (and, on the
-        // TLS path, ~8x the SChannel DecryptMessage calls) for the same bytes.
-        // At gigabit that is the difference between ~2k and ~15k reads a second.
-        // Read directly into `buf`'s tail — no intermediate stack buffer copy.
-        let old = buf.len();
-        buf.resize(old + 64 * 1024, 0);
-        match stream.read(&mut buf[old..]) {
-            Ok(0) => {
-                buf.truncate(old);
-                return Err(std::io::Error::new(
-                    ErrorKind::UnexpectedEof,
-                    "server closed the connection",
-                ));
+        let total = read_tpkt_len(&self.buf[self.head..self.head + TPKT_HEADER_LEN])
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+        if total < TPKT_HEADER_LEN {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "TPKT length smaller than its header",
+            ));
+        }
+        if avail < total {
+            return Ok(None);
+        }
+        let start = self.head;
+        self.head += total;
+        Ok(Some(&self.buf[start..start + total]))
+    }
+
+    /// Read the next complete server PDU as a zero-copy slice, or `Ok(None)` on timeout.
+    pub(crate) fn poll<R: Read>(&mut self, stream: &mut R) -> std::io::Result<Option<&[u8]>> {
+        use std::io::ErrorKind;
+        loop {
+            // Check buffered data first (using raw index check to satisfy borrow checker
+            // across the loop before returning the borrowed slice).
+            if self.peek_ready()? {
+                return self.take_buffered();
             }
-            Ok(n) => buf.truncate(old + n),
-            // Windows can report a raced read timeout as a transient overlapped-I/O
-            // status (ERROR_IO_PENDING 997 / WSA_IO_INCOMPLETE 996 /
-            // ERROR_OPERATION_ABORTED 995) rather than TimedOut; treat all of them
-            // as "no full PDU yet" so heavy on-screen motion never kills the loop.
-            Err(e)
-                if e.kind() == ErrorKind::WouldBlock
-                    || e.kind() == ErrorKind::TimedOut
-                    || matches!(e.raw_os_error(), Some(995 | 996 | 997)) =>
-            {
-                buf.truncate(old);
-                return Ok(None);
+            // Reset/compact before reading into the tail.
+            if self.head == self.tail {
+                self.head = 0;
+                self.tail = 0;
+            } else if self.buf.len() - self.tail < Self::READ_CHUNK {
+                let rem = self.tail - self.head;
+                if self.head > 0 {
+                    self.buf.copy_within(self.head..self.tail, 0);
+                    self.head = 0;
+                    self.tail = rem;
+                }
+                if self.buf.len() - self.tail < Self::READ_CHUNK {
+                    self.buf.resize(self.tail + Self::READ_CHUNK, 0);
+                }
             }
-            Err(e) => {
-                buf.truncate(old);
-                return Err(e);
+            let end = (self.tail + Self::READ_CHUNK).min(self.buf.len());
+            match stream.read(&mut self.buf[self.tail..end]) {
+                Ok(0) => {
+                    return Err(std::io::Error::new(
+                        ErrorKind::UnexpectedEof,
+                        "server closed the connection",
+                    ));
+                }
+                Ok(n) => self.tail += n,
+                Err(e)
+                    if e.kind() == ErrorKind::WouldBlock
+                        || e.kind() == ErrorKind::TimedOut
+                        || matches!(e.raw_os_error(), Some(995 | 996 | 997)) =>
+                {
+                    return Ok(None);
+                }
+                Err(e) => return Err(e),
             }
         }
+    }
+
+    fn peek_ready(&self) -> std::io::Result<bool> {
+        use rdp_pdu::x224::{read_tpkt_len, TPKT_HEADER_LEN};
+        let avail = self.tail - self.head;
+        if avail < TPKT_HEADER_LEN {
+            return Ok(false);
+        }
+        let total = read_tpkt_len(&self.buf[self.head..self.head + TPKT_HEADER_LEN])
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+        if total < TPKT_HEADER_LEN {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "TPKT length smaller than its header",
+            ));
+        }
+        Ok(avail >= total)
     }
 }
 
@@ -2600,7 +2629,7 @@ pub fn run_graphics_session<S: Read + Write, F: FrameSink>(
     let mut udp_last_pressure: u32 = 0;
     // Holds partial inbound bytes between reads so a read timeout (used to wake
     // for input) never splits a PDU.
-    let mut rx_buf: Vec<u8> = Vec::new();
+    let mut rx_buf = TpktRxBuf::new();
     // Debounce window resizes: a drag fires WM_SIZE continuously, and each
     // Display Control request triggers a FULL server-side graphics reset
     // (surfaces torn down, everything re-encoded) — dozens per drag meant
@@ -2921,7 +2950,7 @@ pub fn run_graphics_session<S: Read + Write, F: FrameSink>(
         // producer signals the worker, or the nearest timed chore is due.
         // Without an event wait (WebSocket paths), the socket's read timeout
         // paces the loop exactly as before. Partial bytes stay in `rx_buf`.
-        let pdu = match poll_tpkt_pdu(stream, &mut rx_buf)? {
+        let pdu = match rx_buf.poll(stream)? {
             Some(p) => p,
             None => {
                 if let Some(w) = wait.as_ref() {

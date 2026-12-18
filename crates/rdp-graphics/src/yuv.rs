@@ -12,7 +12,7 @@
 //! into a full YUV444 frame ([`yuv444_to_rgba`] then renders it), per the
 //! MS-RDPEGFX 2.2.4.5 layout (ported from FreeRDP `prim_YUV.c`).
 
-use wide::i32x4;
+use wide::i32x8;
 
 /// Clamp an i32 to a `u8`.
 #[inline]
@@ -33,29 +33,30 @@ fn yuv_to_rgb(yy: i32, u: i32, v: i32) -> (u8, u8, u8) {
     (clamp(r), clamp(g), clamp(b))
 }
 
-/// SIMD YUV → RGBA for four consecutive pixels. `y`/`u`/`v` are already
-/// broadcast/loaded as i32 lanes. Returns 16 bytes `[R0,G0,B0,A0, R1,…]`.
-#[inline]
-fn yuv_to_rgba_4x(y: i32x4, u: i32x4, v: i32x4) -> [u8; 16] {
-    let c = (y - i32x4::splat(16)) * i32x4::splat(298);
-    let d = u - i32x4::splat(128);
-    let e = v - i32x4::splat(128);
-    let r: i32x4 = (c + e * i32x4::splat(459) + i32x4::splat(128)) >> 8;
-    let g: i32x4 = (c - d * i32x4::splat(55) - e * i32x4::splat(136) + i32x4::splat(128)) >> 8;
-    let b: i32x4 = (c + d * i32x4::splat(541) + i32x4::splat(128)) >> 8;
-    let r = r.max(i32x4::splat(0)).min(i32x4::splat(255));
-    let g = g.max(i32x4::splat(0)).min(i32x4::splat(255));
-    let b = b.max(i32x4::splat(0)).min(i32x4::splat(255));
-
-    let [r0, r1, r2, r3] = r.to_array();
-    let [g0, g1, g2, g3] = g.to_array();
-    let [b0, b1, b2, b3] = b.to_array();
-    [
-        r0 as u8, g0 as u8, b0 as u8, 0xFF,
-        r1 as u8, g1 as u8, b1 as u8, 0xFF,
-        r2 as u8, g2 as u8, b2 as u8, 0xFF,
-        r3 as u8, g3 as u8, b3 as u8, 0xFF,
-    ]
+/// SIMD YUV → RGBA for eight consecutive pixels (`i32x8`, native AVX2 on x86-64-v3).
+/// Packs `R | (G << 8) | (B << 16) | (0xFF << 24)` directly in the 256-bit YMM register
+/// to avoid 24 scalar lane extracts and store-forwarding stalls.
+#[inline(always)]
+fn yuv_to_rgba_8x(y: i32x8, u: i32x8, v: i32x8, dst: &mut [u8]) {
+    let c = (y - i32x8::splat(16)) * i32x8::splat(298);
+    let d = u - i32x8::splat(128);
+    let e = v - i32x8::splat(128);
+    let bias = i32x8::splat(128);
+    let zero = i32x8::splat(0);
+    let max255 = i32x8::splat(255);
+    let r: i32x8 = (c + e * i32x8::splat(459) + bias) >> 8;
+    let g: i32x8 = (c - d * i32x8::splat(55) - e * i32x8::splat(136) + bias) >> 8;
+    let b: i32x8 = (c + d * i32x8::splat(541) + bias) >> 8;
+    let r = r.max(zero).min(max255);
+    let g = g.max(zero).min(max255);
+    let b = b.max(zero).min(max255);
+    let g_sh: i32x8 = g << 8;
+    let b_sh: i32x8 = b << 16;
+    let packed = r | g_sh | b_sh | i32x8::splat(0xFF00_0000_u32 as i32);
+    let words = packed.to_array();
+    for (slot, &w) in dst.chunks_exact_mut(4).zip(words.iter()) {
+        slot.copy_from_slice(&w.to_le_bytes());
+    }
 }
 
 /// Convert an NV12 frame to top-down RGBA8.
@@ -95,7 +96,12 @@ pub fn nv12_to_rgba_into(
         return false;
     }
     let row_bytes = width * 4;
-    out.resize(row_bytes * height, 0);
+    let need = row_bytes * height;
+    if out.len() < need {
+        out.resize(need, 0);
+    } else {
+        out.truncate(need);
+    }
     if row_bytes == 0 || height == 0 {
         return true;
     }
@@ -130,16 +136,22 @@ fn nv12_rows_to_rgba(y_plane: &[u8], uv_plane: &[u8], width: usize, stride: usiz
         let yr = &y_plane[y * stride..][..width];
         let uvr = &uv_plane[(y / 2) * stride..][..width.div_ceil(2) * 2];
         let mut x = 0usize;
-        // SIMD 4-pixel chunks. x stays even, so each chunk spans two UV pairs.
-        while x + 4 <= width {
-            let yy = i32x4::new([yr[x] as i32, yr[x + 1] as i32, yr[x + 2] as i32, yr[x + 3] as i32]);
-            let (u0, v0, u1, v1) = (uvr[x] as i32, uvr[x + 1] as i32, uvr[x + 2] as i32, uvr[x + 3] as i32);
-            let u = i32x4::new([u0, u0, u1, u1]);
-            let v = i32x4::new([v0, v0, v1, v1]);
-            dst[x * 4..x * 4 + 16].copy_from_slice(&yuv_to_rgba_4x(yy, u, v));
-            x += 4;
+        // SIMD 8-pixel chunks (AVX2). x stays even, so each chunk spans four UV pairs.
+        while x + 8 <= width {
+            let yy = i32x8::new([
+                yr[x] as i32, yr[x + 1] as i32, yr[x + 2] as i32, yr[x + 3] as i32,
+                yr[x + 4] as i32, yr[x + 5] as i32, yr[x + 6] as i32, yr[x + 7] as i32,
+            ]);
+            let (u0, v0) = (uvr[x] as i32, uvr[x + 1] as i32);
+            let (u1, v1) = (uvr[x + 2] as i32, uvr[x + 3] as i32);
+            let (u2, v2) = (uvr[x + 4] as i32, uvr[x + 5] as i32);
+            let (u3, v3) = (uvr[x + 6] as i32, uvr[x + 7] as i32);
+            let u = i32x8::new([u0, u0, u1, u1, u2, u2, u3, u3]);
+            let v = i32x8::new([v0, v0, v1, v1, v2, v2, v3, v3]);
+            yuv_to_rgba_8x(yy, u, v, &mut dst[x * 4..x * 4 + 32]);
+            x += 8;
         }
-        // Scalar tail (also handles widths < 4).
+        // Scalar tail (also handles widths < 8).
         for x in x..width {
             let uv_x = x & !1;
             let (r, g, b) = yuv_to_rgb(yr[x] as i32, uvr[uv_x] as i32, uvr[uv_x + 1] as i32);
@@ -213,10 +225,19 @@ pub fn nv12_chroma_to_planar(
     let mut u = vec![0u8; cw * ch];
     let mut v = vec![0u8; cw * ch];
     for row in 0..ch {
-        let src = row * stride;
-        for x in 0..cw {
-            u[row * cw + x] = uv[src + 2 * x];
-            v[row * cw + x] = uv[src + 2 * x + 1];
+        let srow = &uv[row * stride..row * stride + cw * 2];
+        let urow = &mut u[row * cw..row * cw + cw];
+        let vrow = &mut v[row * cw..row * cw + cw];
+        let mut x = 0usize;
+        while x + 8 <= cw {
+            let s = &srow[x * 2..x * 2 + 16];
+            urow[x..x + 8].copy_from_slice(&[s[0], s[2], s[4], s[6], s[8], s[10], s[12], s[14]]);
+            vrow[x..x + 8].copy_from_slice(&[s[1], s[3], s[5], s[7], s[9], s[11], s[13], s[15]]);
+            x += 8;
+        }
+        for i in x..cw {
+            urow[i] = srow[2 * i];
+            vrow[i] = srow[2 * i + 1];
         }
     }
     Some((u, v))
@@ -264,40 +285,38 @@ pub fn combine_avc444_to_yuv444(
     let mut u444 = vec![0u8; w * h];
     let mut v444 = vec![0u8; w * h];
 
-    // 1) Base: replicate each main chroma sample across its 2×2 block.
+    // 1+2) Even rows: even columns from main_u/main_v, odd columns from aux_u/aux_v
+    // in a single interleaved pass (eliminates 75% dead stores from naive 2x2 replication).
+    let pairs = w / 2;
+    let has_odd_tail = (w & 1) != 0;
     for cy in 0..hh {
-        for cx in 0..hw {
-            let um = main_u[cy * hw + cx];
-            let vm = main_v[cy * hw + cx];
-            for (dy, dx) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
-                let yy = 2 * cy + dy;
-                let xx = 2 * cx + dx;
-                if yy < h && xx < w {
-                    u444[yy * w + xx] = um;
-                    v444[yy * w + xx] = vm;
-                }
-            }
+        let yy = 2 * cy;
+        if yy >= h {
+            break;
+        }
+        let mu = &main_u[cy * hw..][..hw];
+        let mv = &main_v[cy * hw..][..hw];
+        let au = &aux_u[cy * hw..][..hw];
+        let av = &aux_v[cy * hw..][..hw];
+        let ud = &mut u444[yy * w..yy * w + w];
+        let vd = &mut v444[yy * w..yy * w + w];
+        for cx in 0..pairs {
+            ud[2 * cx] = mu[cx];
+            ud[2 * cx + 1] = au[cx];
+            vd[2 * cx] = mv[cx];
+            vd[2 * cx + 1] = av[cx];
+        }
+        if has_odd_tail {
+            ud[w - 1] = mu[pairs];
+            vd[w - 1] = mv[pairs];
         }
     }
 
-    // 2) Aux chroma planes fill the odd columns of even rows (B6/B7).
-    for cy in 0..hh {
-        for cx in 0..hw {
-            let yy = 2 * cy;
-            let xx = 2 * cx + 1;
-            if yy < h && xx < w {
-                u444[yy * w + xx] = aux_u[cy * hw + cx];
-                v444[yy * w + xx] = aux_v[cy * hw + cx];
-            }
-        }
-    }
-
-    // 3) Aux luma plane fills the odd rows, full width (B4/B5). Source rows
-    //    alternate U/V in 16-row bands; `uy`/`vy` walk the destination odd rows.
+    // 3) Odd rows: full width copied directly from aux_y (16-row alternating U/V bands).
     let mut uy = 0usize;
     let mut vy = 0usize;
     for sy in 0..aux_h {
-        let is_u = (sy % 16) < 8;
+        let is_u = (sy & 15) < 8;
         let pos = if is_u {
             let p = 2 * uy + 1;
             uy += 1;
@@ -315,7 +334,76 @@ pub fn combine_avc444_to_yuv444(
         dst[pos * w..pos * w + w].copy_from_slice(src);
     }
 
+    // Fallback for any trailing odd rows not covered by a short `aux_h`: replicate main chroma.
+    let odd_rows = h / 2;
+    if uy < odd_rows {
+        for cy in uy..odd_rows {
+            let mu = &main_u[cy * hw..][..hw];
+            let ud = &mut u444[(2 * cy + 1) * w..(2 * cy + 1) * w + w];
+            for cx in 0..pairs {
+                let val = mu[cx];
+                ud[2 * cx] = val;
+                ud[2 * cx + 1] = val;
+            }
+            if has_odd_tail {
+                ud[w - 1] = mu[pairs];
+            }
+        }
+    }
+    if vy < odd_rows {
+        for cy in vy..odd_rows {
+            let mv = &main_v[cy * hw..][..hw];
+            let vd = &mut v444[(2 * cy + 1) * w..(2 * cy + 1) * w + w];
+            for cx in 0..pairs {
+                let val = mv[cx];
+                vd[2 * cx] = val;
+                vd[2 * cx + 1] = val;
+            }
+            if has_odd_tail {
+                vd[w - 1] = mv[pairs];
+            }
+        }
+    }
+
     Some((u444, v444))
+}
+
+fn yuv444_rows_to_rgba(
+    y_plane: &[u8],
+    u_plane: &[u8],
+    v_plane: &[u8],
+    width: usize,
+    stride: usize,
+    first: usize,
+    out: &mut [u8],
+) {
+    for (r, dst) in out.chunks_exact_mut(width * 4).enumerate() {
+        let row = (first + r) * stride;
+        let yr = &y_plane[row..][..width];
+        let ur = &u_plane[row..][..width];
+        let vr = &v_plane[row..][..width];
+        let mut x = 0usize;
+        while x + 8 <= width {
+            let yy = i32x8::new([
+                yr[x] as i32, yr[x + 1] as i32, yr[x + 2] as i32, yr[x + 3] as i32,
+                yr[x + 4] as i32, yr[x + 5] as i32, yr[x + 6] as i32, yr[x + 7] as i32,
+            ]);
+            let u = i32x8::new([
+                ur[x] as i32, ur[x + 1] as i32, ur[x + 2] as i32, ur[x + 3] as i32,
+                ur[x + 4] as i32, ur[x + 5] as i32, ur[x + 6] as i32, ur[x + 7] as i32,
+            ]);
+            let v = i32x8::new([
+                vr[x] as i32, vr[x + 1] as i32, vr[x + 2] as i32, vr[x + 3] as i32,
+                vr[x + 4] as i32, vr[x + 5] as i32, vr[x + 6] as i32, vr[x + 7] as i32,
+            ]);
+            yuv_to_rgba_8x(yy, u, v, &mut dst[x * 4..x * 4 + 32]);
+            x += 8;
+        }
+        for x in x..width {
+            let (r, g, b) = yuv_to_rgb(yr[x] as i32, ur[x] as i32, vr[x] as i32);
+            dst[x * 4..x * 4 + 4].copy_from_slice(&[r, g, b, 0xFF]);
+        }
+    }
 }
 
 /// Convert a planar YUV444 frame (one chroma sample per pixel) to top-down
@@ -336,45 +424,31 @@ pub fn yuv444_to_rgba(
     {
         return None;
     }
-    let mut out = vec![0u8; width * height * 4];
-    for y in 0..height {
-        let row = y * stride;
-        let mut x = 0usize;
-        while x + 4 <= width {
-            let yy = i32x4::new([
-                y_plane[row + x] as i32,
-                y_plane[row + x + 1] as i32,
-                y_plane[row + x + 2] as i32,
-                y_plane[row + x + 3] as i32,
-            ]);
-            let u = i32x4::new([
-                u_plane[row + x] as i32,
-                u_plane[row + x + 1] as i32,
-                u_plane[row + x + 2] as i32,
-                u_plane[row + x + 3] as i32,
-            ]);
-            let v = i32x4::new([
-                v_plane[row + x] as i32,
-                v_plane[row + x + 1] as i32,
-                v_plane[row + x + 2] as i32,
-                v_plane[row + x + 3] as i32,
-            ]);
-            let di = (y * width + x) * 4;
-            out[di..di + 16].copy_from_slice(&yuv_to_rgba_4x(yy, u, v));
-            x += 4;
+    let row_bytes = width * 4;
+    let mut out = vec![0u8; row_bytes * height];
+    if row_bytes == 0 || height == 0 {
+        return Some(out);
+    }
+    let threads = if width * height >= 64 * 64 {
+        std::thread::available_parallelism().map_or(1, |n| n.get()).min(8)
+    } else {
+        1
+    };
+    let rows = height.div_ceil(threads.clamp(1, height));
+    match crate::workers::pool().filter(|_| rows < height) {
+        Some(pool) => {
+            let mut chunks = out.chunks_mut(rows * row_bytes).enumerate();
+            let first = chunks.next();
+            pool.in_place_scope(|s| {
+                for (i, chunk) in chunks {
+                    s.spawn(move |_| yuv444_rows_to_rgba(y_plane, u_plane, v_plane, width, stride, i * rows, chunk));
+                }
+                if let Some((_, chunk)) = first {
+                    yuv444_rows_to_rgba(y_plane, u_plane, v_plane, width, stride, 0, chunk);
+                }
+            });
         }
-        for x in x..width {
-            let (r, g, b) = yuv_to_rgb(
-                y_plane[row + x] as i32,
-                u_plane[row + x] as i32,
-                v_plane[row + x] as i32,
-            );
-            let di = (y * width + x) * 4;
-            out[di] = r;
-            out[di + 1] = g;
-            out[di + 2] = b;
-            out[di + 3] = 0xFF;
-        }
+        None => yuv444_rows_to_rgba(y_plane, u_plane, v_plane, width, stride, 0, &mut out),
     }
     Some(out)
 }

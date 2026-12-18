@@ -251,45 +251,111 @@ pub fn parity(data: &[Vec<u8>]) -> Vec<Vec<u8>> {
 /// in turns (see `fecsim`). A frame of one block goes as it is. The
 /// receiver takes shards in any order.
 pub fn send_order(bodies: &Shards, interleave: bool) -> SendOrder {
-    order_of((0..bodies.len()).map(|i| bodies.get(i)[4]), interleave)
+    let n = bodies.len();
+    if !interleave || n <= 1 || bodies.get(0)[4] == bodies.get(n - 1)[4] {
+        return SendOrder::plain(n);
+    }
+    // Step O(blocks) using each block's header k (data) or m (parity).
+    let mut stack = [(0usize, 0usize); 16];
+    let mut len = 0usize;
+    let mut heap = Vec::new();
+    let mut at = 0usize;
+    let mut fast_ok = true;
+    while at < n {
+        let h = bodies.get(at);
+        let blk = h[4];
+        let step = if h[6] < h[7] { h[7] as usize } else { h[8] as usize };
+        if step == 0 || at + step > n || bodies.get(at + step - 1)[4] != blk {
+            fast_ok = false;
+            break;
+        }
+        let run = (at, at + step);
+        if len < stack.len() {
+            stack[len] = run;
+        } else {
+            if heap.is_empty() {
+                heap.extend_from_slice(&stack);
+            }
+            heap.push(run);
+        }
+        len += 1;
+        at += step;
+    }
+    if fast_ok {
+        return SendOrder { stack, stack_len: if heap.is_empty() { len } else { 0 }, heap, plain: 0..0, turn: 0 };
+    }
+    order_of((0..n).map(|i| bodies.get(i)[4]), interleave)
 }
 
 /// [`send_order`] for bodies of these blocks, in their order.
 pub(crate) fn order_of(blocks: impl ExactSizeIterator<Item = u8> + Clone, interleave: bool) -> SendOrder {
     let n = blocks.len();
-    let mut runs = Vec::new();
-    if interleave && blocks.clone().next() != blocks.clone().last() {
-        let mut prev = None;
-        for (i, b) in blocks.enumerate() {
-            if prev != Some(b) {
-                runs.push((i, i));
-                prev = Some(b);
+    if !interleave || n <= 1 {
+        return SendOrder::plain(n);
+    }
+    let mut stack = [(0usize, 0usize); 16];
+    let mut len = 0usize;
+    let mut heap = Vec::new();
+    let mut prev = None;
+    for (i, b) in blocks.enumerate() {
+        if prev != Some(b) {
+            let run = (i, i + 1);
+            if len < stack.len() {
+                stack[len] = run;
+            } else {
+                if heap.is_empty() {
+                    heap.extend_from_slice(&stack);
+                }
+                heap.push(run);
             }
-            runs.last_mut().expect("pushed").1 = i + 1;
+            len += 1;
+            prev = Some(b);
+        } else if heap.is_empty() {
+            stack[len - 1].1 = i + 1;
+        } else {
+            heap.last_mut().expect("pushed").1 = i + 1;
         }
     }
-    SendOrder { runs, plain: 0..n, turn: 0 }
+    if len <= 1 {
+        return SendOrder::plain(n);
+    }
+    SendOrder { stack, stack_len: if heap.is_empty() { len } else { 0 }, heap, plain: 0..0, turn: 0 }
 }
 
 /// See [`send_order`]: body indices, a block's in turn with the others'.
 pub struct SendOrder {
-    /// Each block's bodies yet to go (next, end); empty: in order.
-    runs: Vec<(usize, usize)>,
+    /// Stack-allocated runs for up to 16 blocks (~1.1 MB frames) — zero heap allocs.
+    stack: [(usize, usize); 16],
+    stack_len: usize,
+    heap: Vec<(usize, usize)>,
     plain: std::ops::Range<usize>,
     turn: usize,
+}
+
+impl SendOrder {
+    fn plain(n: usize) -> Self {
+        Self { stack: [(0, 0); 16], stack_len: 0, heap: Vec::new(), plain: 0..n, turn: 0 }
+    }
 }
 
 impl Iterator for SendOrder {
     type Item = usize;
 
     fn next(&mut self) -> Option<usize> {
-        if self.runs.is_empty() {
+        let runs: &mut [(usize, usize)] = if self.stack_len > 0 {
+            &mut self.stack[..self.stack_len]
+        } else if !self.heap.is_empty() {
+            &mut self.heap
+        } else {
             return self.plain.next();
-        }
-        let n = self.runs.len();
+        };
+        let n = runs.len();
         for _ in 0..n {
-            let r = &mut self.runs[self.turn];
-            self.turn = (self.turn + 1) % n;
+            let r = &mut runs[self.turn];
+            self.turn += 1;
+            if self.turn == n {
+                self.turn = 0;
+            }
             if r.0 < r.1 {
                 r.0 += 1;
                 return Some(r.0 - 1);
@@ -356,61 +422,107 @@ pub fn packetize_shards(frame: &OutFrame, fec: f32, buffers: &FrameBuffers) -> S
     let blocks = shards_needed.div_ceil(MAX_BLOCK_DATA);
     assert!(blocks <= 255, "frame too large: {} bytes", frame.data.len());
     let size = SHARD_HEADER + shard_size;
-    let mut buf = buffers.take(shards_needed * size);
+    let total_bytes = shards_needed * size;
+    let mut buf = buffers.take(total_bytes);
     buf.clear();
+    buf.reserve(total_bytes);
     let flags = [(frame.keyframe, FLAG_KEYFRAME), (frame.ltr, FLAG_LTR), (frame.recovery, FLAG_RECOVERY), (frame.probe, FLAG_PROBE)]
         .iter()
         .fold(0, |f, &(on, bit)| if on { f | bit } else { f });
+    // Build the invariant 26-byte header template once on the stack.
+    let mut hdr = [0u8; SHARD_HEADER];
+    hdr[0..4].copy_from_slice(&frame.frame_id.to_le_bytes());
+    hdr[5] = blocks as u8;
+    hdr[9] = flags;
+    hdr[10..14].copy_from_slice(&(frame.data.len() as u32).to_le_bytes());
+    hdr[14..22].copy_from_slice(&frame.capture_us.to_le_bytes());
+    hdr[22..26].copy_from_slice(&frame.encode_us.to_le_bytes());
+
+    let data_len = frame.data.len();
     for b in 0..blocks {
         let first = b * MAX_BLOCK_DATA;
         let k = (shards_needed - first).min(MAX_BLOCK_DATA);
         let m = parity_count(k, b, shards_needed, fec, frame.probe);
+        hdr[4] = b as u8;
+        hdr[7] = k as u8;
+        hdr[8] = m as u8;
         for i in 0..k {
-            ShardHeader {
-                frame_id: frame.frame_id,
-                block: b as u8,
-                blocks: blocks as u8,
-                shard: i as u8,
-                k: k as u8,
-                m: m as u8,
-                flags,
-                frame_len: frame.data.len() as u32,
-                capture_us: frame.capture_us,
-                encode_us: frame.encode_us,
-            }
-            .write(&mut buf);
+            hdr[6] = i as u8;
+            buf.extend_from_slice(&hdr);
             let start = (first + i) * shard_size;
-            if start < frame.data.len() {
-                let end = (start + shard_size).min(frame.data.len());
-                buf.extend_from_slice(&frame.data[start..end]);
+            if start + shard_size <= data_len {
+                buf.extend_from_slice(&frame.data[start..start + shard_size]);
+            } else {
+                if start < data_len {
+                    buf.extend_from_slice(&frame.data[start..data_len]);
+                }
+                buf.resize((first + i + 1) * size, 0);
             }
-            buf.resize((first + i + 1) * size, 0);
         }
     }
     Shards { buf, size, home: Some(buffers.clone()) }
 }
 
 /// [`parity`] for [`packetize_shards`]' bodies, into `out` (reused frame to
-/// frame). Still `m` allocations a block inside [`fec::encode`].
+/// frame) with zero per-block heap allocations via [`fec::encode_into`].
 pub fn parity_shards(data: &Shards, out: &mut Shards) {
     out.buf.clear();
     out.size = data.size;
-    let mut refs: [&[u8]; MAX_BLOCK_DATA] = [&[]; MAX_BLOCK_DATA];
-    let (n, mut at) = (data.len(), 0);
-    while let Some(head) = (at < n).then(|| ShardHeader::read(data.get(at))).flatten() {
+    let n = data.len();
+    if n == 0 || data.size <= SHARD_HEADER {
+        return;
+    }
+    // Pass 1: sum total parity shards across blocks so `out.buf` is sized once.
+    let mut total_m = 0usize;
+    let mut at = 0usize;
+    while at < n {
+        let Some(head) = ShardHeader::read(data.get(at)) else { break };
         let k = (head.k as usize).clamp(1, (n - at).min(MAX_BLOCK_DATA));
+        total_m += head.m as usize;
+        at += k;
+    }
+    if total_m == 0 {
+        return;
+    }
+    let body_size = data.size;
+    out.buf.resize(total_m * body_size, 0);
+
+    let mut refs: [&[u8]; MAX_BLOCK_DATA] = [&[]; MAX_BLOCK_DATA];
+    let mut at = 0usize;
+    let mut out_off = 0usize;
+    while at < n {
+        let Some(head) = ShardHeader::read(data.get(at)) else { break };
+        let k = (head.k as usize).clamp(1, (n - at).min(MAX_BLOCK_DATA));
+        let m = head.m as usize;
         for (j, r) in refs.iter_mut().take(k).enumerate() {
             *r = &data.get(at + j)[SHARD_HEADER..];
         }
         at += k;
-        let m = head.m as usize;
         if m == 0 {
             continue;
         }
-        for (i, payload) in fec::encode(&refs[..k], m).into_iter().enumerate() {
-            ShardHeader { shard: (k + i) as u8, ..head }.write(&mut out.buf);
-            out.buf.extend_from_slice(&payload);
+        let block_bytes = m * body_size;
+        let block_slice = &mut out.buf[out_off..out_off + block_bytes];
+        out_off += block_bytes;
+        // Write 26-byte headers and collect mutable payload slices directly into `out.buf`.
+        let mut hdr = [0u8; SHARD_HEADER];
+        hdr[0..4].copy_from_slice(&head.frame_id.to_le_bytes());
+        hdr[4] = head.block;
+        hdr[5] = head.blocks;
+        hdr[7] = head.k;
+        hdr[8] = head.m;
+        hdr[9] = head.flags;
+        hdr[10..14].copy_from_slice(&head.frame_len.to_le_bytes());
+        hdr[14..22].copy_from_slice(&head.capture_us.to_le_bytes());
+        hdr[22..26].copy_from_slice(&head.encode_us.to_le_bytes());
+
+        let mut parity_slices: [&mut [u8]; MAX_BLOCK_PARITY] = std::array::from_fn(|_| &mut [][..]);
+        for (i, chunk) in block_slice.chunks_exact_mut(body_size).enumerate() {
+            hdr[6] = (k + i) as u8;
+            chunk[..SHARD_HEADER].copy_from_slice(&hdr);
+            parity_slices[i] = &mut chunk[SHARD_HEADER..];
         }
+        fec::encode_into(&refs[..k], &mut parity_slices[..m]);
     }
 }
 
@@ -571,7 +683,11 @@ pub struct Reassembler {
     /// Shard buffers (parity, and data for a rebuild), reused for the next
     /// ones (not an allocation and a free per packet).
     pool: Vec<Vec<u8>>,
-    /// A block's shards for [`fec::reconstruct`] (kept for its allocation).
+    /// Recycled `blocks` vectors from completed/scrapped frames (zero allocs/frame).
+    blocks_pool: Vec<Vec<Option<Block>>>,
+    /// Recycled `parity` vectors from completed blocks (zero allocs/block).
+    parity_vec_pool: Vec<Vec<Option<Vec<u8>>>>,
+    /// A block's shards for [`fec::reconstruct`] (staged mode fallback).
     scratch: Vec<Option<Vec<u8>>>,
     buffers: FrameBuffers,
     stage: bool,
@@ -587,6 +703,8 @@ impl Default for Reassembler {
             floor: DelayFloor::default(),
             train: None,
             pool: Vec::new(),
+            blocks_pool: Vec::new(),
+            parity_vec_pool: Vec::new(),
             scratch: Vec::new(),
             buffers: FrameBuffers::default(),
             stage: false,
@@ -623,7 +741,14 @@ impl FrameBuffers {
     /// (else the largest, grown), or a new one.
     fn take(&self, len: usize) -> Vec<u8> {
         let mut free = self.0.lock().unwrap();
-        let fits = free.iter().enumerate().filter(|(_, b)| b.capacity() >= len).min_by_key(|(_, b)| b.capacity()).map(|(i, _)| i);
+        // Prefer an already-initialized buffer (`b.len() >= len`) so `resize` doesn't zero-fill.
+        let fits = free
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.len() >= len)
+            .min_by_key(|(_, b)| b.len())
+            .or_else(|| free.iter().enumerate().filter(|(_, b)| b.capacity() >= len).min_by_key(|(_, b)| b.capacity()))
+            .map(|(i, _)| i);
         let pick = fits.or_else(|| free.iter().enumerate().max_by_key(|(_, b)| b.capacity()).map(|(i, _)| i));
         let mut data = pick.map(|i| free.swap_remove(i)).unwrap_or_default();
         drop(free);
@@ -717,21 +842,22 @@ impl Reassembler {
     /// Feed one video packet body (already decrypted); `now_us` is the local
     /// clock. Returns any frames completed or given up on as a result.
     pub fn push(&mut self, body: &[u8], now_us: u64) -> Vec<Event> {
+        let mut events = Vec::new();
+        self.push_into(body, now_us, &mut events);
+        events
+    }
+
+    /// Zero-allocation variant of [`Self::push`] appending results into `events`.
+    pub fn push_into(&mut self, body: &[u8], now_us: u64, events: &mut Vec<Event>) {
         let Some(h) = ShardHeader::read(body) else {
-            return Vec::new();
+            return;
         };
         let payload = &body[SHARD_HEADER..];
         let (k, m) = (h.k as usize, h.m as usize);
         if k == 0 || k > MAX_BLOCK_DATA || m > MAX_BLOCK_PARITY || h.shard as usize >= k + m || h.block >= h.blocks || payload.is_empty() {
-            return Vec::new();
+            return;
         }
-        // Every authentic shard's bytes count as delivered, even parity
-        // arriving after its frame completed: the host's rate controller
-        // compares them with everything it sent. (Not in `shards`, the loss
-        // estimate's denominator: late parity would dilute it.)
         self.stats.bytes += body.len() as u64;
-        // A probe train is timed whole, parity arriving after its frame
-        // completed too (before the check below drops that).
         if h.flags & FLAG_PROBE != 0 {
             match &mut self.train {
                 Some(t) if t.frame_id == h.frame_id => {
@@ -747,22 +873,19 @@ impl Reassembler {
             self.finish_train();
         }
         if self.base.is_some_and(|b| h.frame_id.wrapping_sub(b) > u32::MAX / 2) {
-            return Vec::new(); // older than what we've already delivered
+            return;
         }
         self.stats.shards += 1;
-        let mut events = Vec::new();
         let slot = h.frame_id as usize % MAX_IN_FLIGHT;
         if self.slots[slot].as_ref().map_or(true, |a| a.frame_id != h.frame_id) {
-            // Under sustained loss nothing completes, so nothing else would
-            // ever trim the partial frames: give up on any a whole window
-            // older than this one.
             let base = *self.base.get_or_insert(h.frame_id);
             if h.frame_id.wrapping_sub(base) >= MAX_IN_FLIGHT as u32 {
                 let new_base = h.frame_id.wrapping_sub(MAX_IN_FLIGHT as u32 - 1);
                 for s in &mut self.slots {
                     if s.as_ref().is_some_and(|a| a.frame_id.wrapping_sub(new_base) > u32::MAX / 2) {
                         let a = s.take().expect("checked");
-                        self.buffers.give(Self::scrap(&mut self.pool, a));
+                        let data = Self::scrap(&mut self.pool, &mut self.blocks_pool, &mut self.parity_vec_pool, a);
+                        self.buffers.give(data);
                     }
                 }
                 let next = self.next.unwrap_or(base);
@@ -770,15 +893,22 @@ impl Reassembler {
                 self.stats.frames_lost += new_base.wrapping_sub(next);
                 (self.next, self.base) = (Some(new_base), Some(new_base));
             }
-            let blocks = h.blocks as usize;
-            if h.frame_len as usize > blocks * MAX_BLOCK_DATA * payload.len() {
-                return events; // more than its shards could carry
+            let blocks_n = h.blocks as usize;
+            if h.frame_len as usize > blocks_n * MAX_BLOCK_DATA * payload.len() {
+                return;
             }
             let mut data = self.buffers.take(h.frame_len as usize);
-            data.resize(h.frame_len as usize, 0);
+            if data.len() < h.frame_len as usize {
+                data.resize(h.frame_len as usize, 0);
+            } else {
+                data.truncate(h.frame_len as usize);
+            }
+            let mut blocks = self.blocks_pool.pop().unwrap_or_default();
+            blocks.clear();
+            blocks.resize_with(blocks_n, || None);
             self.slots[slot] = Some(Assembly {
                 frame_id: h.frame_id,
-                blocks: (0..blocks).map(|_| None).collect(),
+                blocks,
                 blocks_done: 0,
                 shard_size: payload.len(),
                 frame_len: h.frame_len as usize,
@@ -791,25 +921,31 @@ impl Reassembler {
         }
         let a = self.slots[slot].as_mut().expect("in flight");
         if payload.len() != a.shard_size || a.blocks.len() != h.blocks as usize {
-            return events; // inconsistent with this frame's other shards
+            return;
         }
         let stage = self.stage;
         let span = a.span(h.block as usize, h.shard as usize);
-        let block = a.blocks[h.block as usize].get_or_insert_with(|| Block {
-            k,
-            data: 0,
-            staged: if stage { vec![None; k] } else { Vec::new() },
-            parity: vec![None; m],
-            have: 0,
-            done: false,
+        let parity_vec_pool = &mut self.parity_vec_pool;
+        let block = a.blocks[h.block as usize].get_or_insert_with(|| {
+            let mut parity = parity_vec_pool.pop().unwrap_or_default();
+            parity.clear();
+            parity.resize_with(m, || None);
+            Block {
+                k,
+                data: 0,
+                staged: if stage { vec![None; k] } else { Vec::new() },
+                parity,
+                have: 0,
+                done: false,
+            }
         });
         if block.done || block.k != k || block.parity.len() != m {
-            return events;
+            return;
         }
         let i = h.shard as usize;
         if i < k {
             if block.data & 1 << i != 0 {
-                return events;
+                return;
             }
             block.data |= 1 << i;
             if stage {
@@ -819,17 +955,17 @@ impl Reassembler {
             }
         } else {
             if block.parity[i - k].is_some() {
-                return events;
+                return;
             }
             block.parity[i - k] = Some(pooled(&mut self.pool, payload, payload.len()));
         }
         block.have += 1;
         if block.have < block.k {
-            return events;
+            return;
         }
         let missing = k - block.data.count_ones() as usize;
         if (missing > 0 || stage) && !Self::rebuild(a, h.block as usize, &mut self.pool, &mut self.scratch, stage) {
-            return events;
+            return;
         }
         self.stats.recovered += missing as u32;
         let block = a.blocks[h.block as usize].as_mut().expect("block");
@@ -839,38 +975,83 @@ impl Reassembler {
         }
         a.blocks_done += 1;
         if a.blocks_done < a.blocks.len() {
-            return events;
+            return;
         }
-        events.extend(self.complete(h.frame_id));
-        events
+        self.complete_into(h.frame_id, events);
     }
 
-    /// Block `b` of `a` from any `k` of its shards: the data shards missing
-    /// (all of them, when staging) rebuilt and written into the frame.
-    /// Data shards already in the frame are copied out for
-    /// [`fec::reconstruct`], which wants each in a buffer of its own.
+    /// Zero-copy block reconstruction using [`fec::reconstruct_into`] (default
+    /// un-staged path reads arrived data shards directly from `a.data` without
+    /// copying them out into separate buffers).
     fn rebuild(a: &mut Assembly, b: usize, pool: &mut Vec<Vec<u8>>, scratch: &mut Vec<Option<Vec<u8>>>, stage: bool) -> bool {
         let size = a.shard_size;
         let k = a.blocks[b].as_ref().map_or(0, |bl| bl.k);
         let spans: [_; MAX_BLOCK_DATA] = std::array::from_fn(|i| if i < k { a.span(b, i) } else { 0..0 });
+        if !stage {
+            let block = a.blocks[b].as_mut().expect("block");
+            let m = block.parity.len();
+            let mut data_refs: [Option<&[u8]>; MAX_BLOCK_DATA] = [None; MAX_BLOCK_DATA];
+            let mut missing_indices = [0usize; MAX_BLOCK_DATA];
+            let mut missing_n = 0usize;
+            for i in 0..k {
+                if block.data & (1u64 << i) != 0 {
+                    data_refs[i] = Some(&a.data[spans[i].clone()]);
+                } else {
+                    missing_indices[missing_n] = i;
+                    missing_n += 1;
+                }
+            }
+            if missing_n == 0 {
+                return true;
+            }
+            let mut parity_refs: [Option<&mut [u8]>; MAX_BLOCK_PARITY] = std::array::from_fn(|_| None);
+            for (i, slot) in block.parity.iter_mut().enumerate() {
+                parity_refs[i] = slot.as_deref_mut();
+            }
+            // Pull only `missing_n` (typically 1) output buffers from `pool`.
+            let mut out_bufs: Vec<Vec<u8>> = (0..missing_n)
+                .map(|_| {
+                    let mut v = pool.pop().unwrap_or_default();
+                    v.resize(size, 0);
+                    v
+                })
+                .collect();
+            let ok = {
+                let mut out_refs: [&mut [u8]; MAX_BLOCK_DATA] = std::array::from_fn(|_| &mut [][..]);
+                for (x, buf) in out_bufs.iter_mut().enumerate() {
+                    out_refs[x] = &mut buf[..size];
+                }
+                fec::reconstruct_into(&data_refs[..k], &mut parity_refs[..m], &mut out_refs[..missing_n])
+            };
+            if ok {
+                for (x, buf) in out_bufs.into_iter().enumerate() {
+                    let idx = missing_indices[x];
+                    a.data[spans[idx].clone()].copy_from_slice(&buf[..spans[idx].len()]);
+                    recycle(pool, buf);
+                }
+            } else {
+                for buf in out_bufs {
+                    recycle(pool, buf);
+                }
+            }
+            return ok;
+        }
+
         let block = a.blocks[b].as_mut().expect("block");
         scratch.clear();
-        for (i, span) in spans.iter().take(k).enumerate() {
-            scratch.push(match stage {
-                true => block.staged[i].take(),
-                false => (block.data & 1 << i != 0).then(|| pooled(pool, &a.data[span.clone()], size)),
-            });
+        for i in 0..k {
+            scratch.push(block.staged[i].take());
         }
         scratch.extend(block.parity.iter_mut().map(Option::take));
         let ok = fec::reconstruct(scratch, k);
         for (i, s) in scratch.drain(..).enumerate() {
             let Some(s) = s else { continue };
             if !ok && i >= k {
-                block.parity[i - k] = Some(s); // (kept for another try)
-            } else if !ok && stage {
+                block.parity[i - k] = Some(s);
+            } else if !ok {
                 block.staged[i] = Some(s);
             } else {
-                if ok && i < k && (stage || block.data & 1 << i == 0) {
+                if ok && i < k {
                     a.data[spans[i].clone()].copy_from_slice(&s[..spans[i].len()]);
                 }
                 recycle(pool, s);
@@ -879,38 +1060,52 @@ impl Reassembler {
         ok
     }
 
-    /// A frame given up on (or delivered): its shard buffers back in the
-    /// pool, and its data for the caller.
-    fn scrap(pool: &mut Vec<Vec<u8>>, a: Assembly) -> Vec<u8> {
-        for block in a.blocks.into_iter().flatten() {
-            for s in block.staged.into_iter().chain(block.parity).flatten() {
+    /// A frame given up on (or delivered): its shard buffers and block Vecs
+    /// back in the pools, and its data for the caller.
+    fn scrap(
+        pool: &mut Vec<Vec<u8>>,
+        blocks_pool: &mut Vec<Vec<Option<Block>>>,
+        parity_vec_pool: &mut Vec<Vec<Option<Vec<u8>>>>,
+        mut a: Assembly,
+    ) -> Vec<u8> {
+        for block in a.blocks.drain(..).flatten() {
+            for s in block.staged.into_iter().flatten() {
                 recycle(pool, s);
             }
+            let mut pvec = block.parity;
+            for s in pvec.drain(..).flatten() {
+                recycle(pool, s);
+            }
+            if parity_vec_pool.len() < 64 {
+                parity_vec_pool.push(pvec);
+            }
+        }
+        if blocks_pool.len() < 32 {
+            blocks_pool.push(a.blocks);
         }
         a.data
     }
 
-    fn complete(&mut self, frame_id: u32) -> Vec<Event> {
-        let mut events = Vec::new();
+    fn complete_into(&mut self, frame_id: u32, events: &mut Vec<Event>) {
         let next = self.next.unwrap_or(frame_id);
         if frame_id != next {
             events.push(Event::Lost { first: next, last: frame_id.wrapping_sub(1) });
             self.stats.frames_lost += frame_id.wrapping_sub(next);
         }
         let a = self.slots[frame_id as usize % MAX_IN_FLIGHT].take().expect("assembly");
-        // Drop everything older: all in the window below it.
         let base = self.base.unwrap_or(frame_id);
         for id in (0..frame_id.wrapping_sub(base).min(MAX_IN_FLIGHT as u32)).map(|i| base.wrapping_add(i)) {
             let s = &mut self.slots[id as usize % MAX_IN_FLIGHT];
             if s.as_ref().is_some_and(|o| o.frame_id == id) {
                 let o = s.take().expect("checked");
-                self.buffers.give(Self::scrap(&mut self.pool, o));
+                let data = Self::scrap(&mut self.pool, &mut self.blocks_pool, &mut self.parity_vec_pool, o);
+                self.buffers.give(data);
             }
         }
         (self.next, self.base) = (Some(frame_id.wrapping_add(1)), Some(frame_id.wrapping_add(1)));
         let (flags, capture_us, encode_us, first_rx_us) = (a.flags, a.capture_us, a.encode_us, a.first_rx_us);
         self.floor.prompt(first_rx_us as i64 - (capture_us + encode_us as u64) as i64, first_rx_us);
-        let data = Self::scrap(&mut self.pool, a);
+        let data = Self::scrap(&mut self.pool, &mut self.blocks_pool, &mut self.parity_vec_pool, a);
         self.stats.frames += 1;
         events.push(Event::Frame(InFrame {
             frame_id,
@@ -922,7 +1117,6 @@ impl Reassembler {
             encode_us,
             first_rx_us,
         }));
-        events
     }
 }
 

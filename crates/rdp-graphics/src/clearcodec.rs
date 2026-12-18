@@ -14,7 +14,8 @@
 //! Wire integers are little-endian; on-wire pixels are `B,G,R`. Validated by
 //! structural unit tests here; exact server interop is confirmed live.
 
-use wide::u8x16;
+use std::borrow::Cow;
+use wide::{i16x8, u8x16};
 
 const GLYPH_CACHE: usize = 4000;
 const VBAR_CACHE: usize = 32768;
@@ -43,6 +44,8 @@ pub struct ClearDecoder {
     short_vbar: Vec<Pixels>,
     vbar_cursor: usize,
     short_vbar_cursor: usize,
+    /// Reusable NSCodec RLE decompression buffers (Luma, Co, Cg) across tiles.
+    nsc_scratch: [Vec<u8>; 3],
 }
 
 impl Default for ClearDecoder {
@@ -184,6 +187,7 @@ impl ClearDecoder {
             short_vbar: vec![Pixels::default(); SHORT_VBAR_CACHE],
             vbar_cursor: 0,
             short_vbar_cursor: 0,
+            nsc_scratch: [Vec::new(), Vec::new(), Vec::new()],
         }
     }
 
@@ -219,10 +223,6 @@ impl ClearDecoder {
         if w == 0 || h == 0 {
             return None;
         }
-        let mut dst = match seed {
-            Some(s) if s.len() == w * h * 4 => s.to_vec(),
-            _ => vec![0u8; w * h * 4],
-        };
         let mut r = Reader::new(data);
 
         let glyph_flags = r.u8()?;
@@ -243,18 +243,22 @@ impl ClearDecoder {
                 return None;
             }
             if glyph_flags & FLAG_GLYPH_HIT != 0 {
-                // Replay a cached glyph: copy w*h pixels straight out.
+                // Replay a cached glyph directly — skips allocating/zeroing `dst` first.
                 let g = &self.glyphs[gi];
                 if g.count < w * h {
                     return None;
                 }
-                dst.copy_from_slice(&g.rgba[..w * h * 4]);
-                return Some(dst);
+                return Some(g.rgba[..w * h * 4].to_vec());
             }
             if w * h > 1024 * 1024 {
                 return None;
             }
         }
+
+        let mut dst = match seed {
+            Some(s) if s.len() == w * h * 4 => s.to_vec(),
+            _ => vec![0u8; w * h * 4],
+        };
 
         let residual_bytes = r.u32()? as usize;
         let bands_bytes = r.u32()? as usize;
@@ -274,7 +278,7 @@ impl ClearDecoder {
         }
         let sc = if subcodec_bytes > 0 {
             r.take(subcodec_bytes)
-                .map(|s| subcodecs(s, w, h, &mut dst))
+                .map(|s| subcodecs(s, w, h, &mut dst, &mut self.nsc_scratch))
                 .unwrap_or([0; 3])
         } else {
             [0; 3]
@@ -298,13 +302,14 @@ impl ClearDecoder {
             );
         }
 
-        // Store the finished tile into the glyph cache for later GLYPH_HITs.
+        // Store the finished tile into the glyph cache for later GLYPH_HITs,
+        // reusing any existing buffer capacity in that slot.
         if let Some(gi) = glyph_index {
             if glyph_flags & FLAG_GLYPH_HIT == 0 {
-                self.glyphs[gi] = Pixels {
-                    count: w * h,
-                    rgba: dst.clone(),
-                };
+                let g = &mut self.glyphs[gi];
+                g.count = w * h;
+                g.rgba.clear();
+                g.rgba.extend_from_slice(&dst);
             }
         }
         Some(dst)
@@ -427,7 +432,7 @@ fn residual(data: &[u8], w: usize, h: usize, dst: &mut [u8]) -> Option<()> {
 /// Subcodec layer: rectangular regions coded RAW / NSCodec / RLEX. Best-effort
 /// (stops at the first malformed record). Returns how many regions of each kind
 /// were decoded: `[raw, nscodec, rlex]` (for diagnostics).
-fn subcodecs(data: &[u8], w: usize, h: usize, dst: &mut [u8]) -> [usize; 3] {
+fn subcodecs(data: &[u8], w: usize, h: usize, dst: &mut [u8], nsc_scratch: &mut [Vec<u8>; 3]) -> [usize; 3] {
     let mut counts = [0usize; 3];
     let mut r = Reader::new(data);
     while r.remaining() >= 13 {
@@ -451,7 +456,7 @@ fn subcodecs(data: &[u8], w: usize, h: usize, dst: &mut [u8]) -> [usize; 3] {
                 counts[0] += 1;
             }
             SUBCODEC_NSCODEC => {
-                let _ = nscodec_region(sub, x_start, y_start, rw, rh, w, h, dst);
+                let _ = nscodec_region(sub, x_start, y_start, rw, rh, w, h, dst, nsc_scratch);
                 counts[1] += 1;
             }
             SUBCODEC_RLEX => {
@@ -550,8 +555,8 @@ fn rlex_region(
     if palette_count == 0 || palette_count > 127 {
         return None;
     }
-    let mut palette = vec![[0u8; 3]; palette_count]; // stored R,G,B
-    for p in palette.iter_mut() {
+    let mut palette = [[0u8; 3]; 128]; // stored R,G,B on the stack (max 127 entries)
+    for p in palette[..palette_count].iter_mut() {
         let (b, g, rr) = (r.u8()?, r.u8()?, r.u8()?);
         *p = [rr, g, b];
     }
@@ -599,6 +604,7 @@ fn rlex_region(
 /// (optionally chroma-subsampled), inverse-transformed to RGBA. Used for smooth
 /// / photographic / gradient content (window chrome, images, video frames).
 /// Output is opaque (the alpha plane isn't applied — the desktop is opaque).
+#[allow(clippy::too_many_arguments)]
 fn nscodec_region(
     data: &[u8],
     x0: usize,
@@ -608,6 +614,7 @@ fn nscodec_region(
     w: usize,
     h: usize,
     dst: &mut [u8],
+    scratch: &mut [Vec<u8>; 3],
 ) -> Option<()> {
     if rw == 0 || rh == 0 || data.len() < 20 {
         return None;
@@ -645,18 +652,36 @@ fn nscodec_region(
         off += bc;
         s
     };
-    let luma = nsc_plane(next(luma_bc), luma_orig);
-    let co = nsc_plane(next(co_bc), chroma_orig);
-    let cg = nsc_plane(next(cg_bc), chroma_orig);
+    let [s_luma, s_co, s_cg] = scratch;
+    let luma = nsc_plane_into(next(luma_bc), luma_orig, s_luma);
+    let co = nsc_plane_into(next(co_bc), chroma_orig, s_co);
+    let cg = nsc_plane_into(next(cg_bc), chroma_orig, s_cg);
 
     // Planes are exactly `*_orig` bytes, so every in-region index is in
-    // range; clip to the tile once, then convert whole rows. The chroma
-    // colour-loss shift (with its i8 wrap) is a 256-entry table.
+    // range; clip to the tile once, then convert whole rows with 8-wide SIMD.
     let chroma: [i16; 256] = std::array::from_fn(|v| (((v as i16) << shift) as i8) as i16);
     let rows = rh.min(h.saturating_sub(y0));
     let cols = rw.min(w.saturating_sub(x0));
     if cols == 0 {
         return Some(());
+    }
+    let zero = i16x8::splat(0);
+    let max255 = i16x8::splat(255);
+    #[inline(always)]
+    fn ycocg_8x(yv: i16x8, cov: i16x8, cgv: i16x8, zero: i16x8, max255: i16x8) -> [u8; 32] {
+        let r = (yv + cov - cgv).max(zero).min(max255).to_array();
+        let g = (yv + cgv).max(zero).min(max255).to_array();
+        let b = (yv - cov - cgv).max(zero).min(max255).to_array();
+        [
+            r[0] as u8, g[0] as u8, b[0] as u8, 0xFF,
+            r[1] as u8, g[1] as u8, b[1] as u8, 0xFF,
+            r[2] as u8, g[2] as u8, b[2] as u8, 0xFF,
+            r[3] as u8, g[3] as u8, b[3] as u8, 0xFF,
+            r[4] as u8, g[4] as u8, b[4] as u8, 0xFF,
+            r[5] as u8, g[5] as u8, b[5] as u8, 0xFF,
+            r[6] as u8, g[6] as u8, b[6] as u8, 0xFF,
+            r[7] as u8, g[7] as u8, b[7] as u8, 0xFF,
+        ]
     }
     let px = |yv: u8, co: u8, cg: u8| -> [u8; 4] {
         let (yv, cov, cgv) = (yv as i16, chroma[co as usize], chroma[cg as usize]);
@@ -670,58 +695,85 @@ fn nscodec_region(
     for y in 0..rows {
         let lrow = &luma[y * luma_stride..][..cols];
         let o = ((y0 + y) * w + x0) * 4;
-        let drow = dst[o..o + cols * 4].chunks_exact_mut(4);
+        let drow = &mut dst[o..o + cols * 4];
         if subsample {
             let c = (y >> 1) * chroma_stride;
             let (corow, cgrow) = (&co[c..][..cols.div_ceil(2)], &cg[c..][..cols.div_ceil(2)]);
-            for (x, (d, &yv)) in drow.zip(lrow).enumerate() {
-                d.copy_from_slice(&px(yv, corow[x >> 1], cgrow[x >> 1]));
+            let mut x = 0usize;
+            while x + 8 <= cols {
+                let yv = i16x8::new([
+                    lrow[x] as i16, lrow[x + 1] as i16, lrow[x + 2] as i16, lrow[x + 3] as i16,
+                    lrow[x + 4] as i16, lrow[x + 5] as i16, lrow[x + 6] as i16, lrow[x + 7] as i16,
+                ]);
+                let hx = x >> 1;
+                let (co0, co1, co2, co3) = (chroma[corow[hx] as usize], chroma[corow[hx + 1] as usize], chroma[corow[hx + 2] as usize], chroma[corow[hx + 3] as usize]);
+                let (cg0, cg1, cg2, cg3) = (chroma[cgrow[hx] as usize], chroma[cgrow[hx + 1] as usize], chroma[cgrow[hx + 2] as usize], chroma[cgrow[hx + 3] as usize]);
+                let cov = i16x8::new([co0, co0, co1, co1, co2, co2, co3, co3]);
+                let cgv = i16x8::new([cg0, cg0, cg1, cg1, cg2, cg2, cg3, cg3]);
+                drow[x * 4..x * 4 + 32].copy_from_slice(&ycocg_8x(yv, cov, cgv, zero, max255));
+                x += 8;
+            }
+            for x in x..cols {
+                drow[x * 4..x * 4 + 4].copy_from_slice(&px(lrow[x], corow[x >> 1], cgrow[x >> 1]));
             }
         } else {
             let c = y * rw;
             let (corow, cgrow) = (&co[c..][..cols], &cg[c..][..cols]);
-            for (((d, &yv), &cov), &cgv) in drow.zip(lrow).zip(corow).zip(cgrow) {
-                d.copy_from_slice(&px(yv, cov, cgv));
+            let mut x = 0usize;
+            while x + 8 <= cols {
+                let yv = i16x8::new([
+                    lrow[x] as i16, lrow[x + 1] as i16, lrow[x + 2] as i16, lrow[x + 3] as i16,
+                    lrow[x + 4] as i16, lrow[x + 5] as i16, lrow[x + 6] as i16, lrow[x + 7] as i16,
+                ]);
+                let cov = i16x8::new([
+                    chroma[corow[x] as usize], chroma[corow[x + 1] as usize], chroma[corow[x + 2] as usize], chroma[corow[x + 3] as usize],
+                    chroma[corow[x + 4] as usize], chroma[corow[x + 5] as usize], chroma[corow[x + 6] as usize], chroma[corow[x + 7] as usize],
+                ]);
+                let cgv = i16x8::new([
+                    chroma[cgrow[x] as usize], chroma[cgrow[x + 1] as usize], chroma[cgrow[x + 2] as usize], chroma[cgrow[x + 3] as usize],
+                    chroma[cgrow[x + 4] as usize], chroma[cgrow[x + 5] as usize], chroma[cgrow[x + 6] as usize], chroma[cgrow[x + 7] as usize],
+                ]);
+                drow[x * 4..x * 4 + 32].copy_from_slice(&ycocg_8x(yv, cov, cgv, zero, max255));
+                x += 8;
+            }
+            for x in x..cols {
+                drow[x * 4..x * 4 + 4].copy_from_slice(&px(lrow[x], corow[x], cgrow[x]));
             }
         }
     }
     Some(())
 }
 
-/// Decode one NSCodec plane payload (`rle`, `planeSize` bytes on the wire) into
-/// `orig_size` bytes: empty → all-`0xFF`; already `>= orig_size` → stored raw;
-/// otherwise RLE-decompressed.
-fn nsc_plane(rle: &[u8], orig_size: usize) -> Vec<u8> {
+/// Zero-copy-when-raw, scratch-reusing NSCodec plane decoder.
+fn nsc_plane_into<'a>(rle: &'a [u8], orig_size: usize, scratch: &'a mut Vec<u8>) -> Cow<'a, [u8]> {
     if orig_size == 0 {
-        return Vec::new();
-    }
-    if rle.is_empty() {
-        return vec![0xFF; orig_size];
+        return Cow::Borrowed(&[]);
     }
     if rle.len() >= orig_size {
-        return rle[..orig_size].to_vec();
+        return Cow::Borrowed(&rle[..orig_size]);
     }
-    nsc_rle(rle, orig_size)
+    if rle.is_empty() {
+        scratch.clear();
+        scratch.resize(orig_size, 0xFF);
+        return Cow::Borrowed(scratch.as_slice());
+    }
+    nsc_rle_into(rle, orig_size, scratch);
+    Cow::Borrowed(scratch.as_slice())
 }
 
-/// NSCodec RLE: a run is two equal bytes followed by a count (`< 0xFF` → +2
-/// bias; `0xFF` → an exact 32-bit length follows). The final 4 bytes of every
-/// plane are stored literally. Robust to truncated/garbage input.
-fn nsc_rle(input: &[u8], orig_size: usize) -> Vec<u8> {
-    let mut out = vec![0u8; orig_size];
+/// NSCodec RLE into a reusable scratch buffer.
+fn nsc_rle_into(input: &[u8], orig_size: usize, out: &mut Vec<u8>) {
+    out.clear();
+    out.resize(orig_size, 0);
     if orig_size <= 4 {
         for k in 0..orig_size {
             out[k] = *input.get(k).unwrap_or(&0);
         }
-        return out;
+        return;
     }
     let mut i = 0usize;
     let mut pos = 0usize;
     while pos + 4 < orig_size {
-        // Fast path: a whole token's bytes are present and this isn't the
-        // single-literal slot before the tail. Short runs are one 8-byte
-        // store; bytes past the run are rewritten by later tokens or the tail,
-        // or re-zeroed below if the input stops early.
         if let (Some(b), true) = (input.get(i..i + 7), pos + 5 < orig_size) {
             let value = b[0];
             if b[1] != value {
@@ -753,7 +805,7 @@ fn nsc_rle(input: &[u8], orig_size: usize) -> Vec<u8> {
             out[pos] = value;
             pos += 1;
         } else if input.get(i) == Some(&value) {
-            i += 1; // consume the duplicate byte
+            i += 1;
             let Some(&n) = input.get(i) else { break };
             i += 1;
             let len = if n < 0xFF {
@@ -771,14 +823,18 @@ fn nsc_rle(input: &[u8], orig_size: usize) -> Vec<u8> {
             pos += 1;
         }
     }
-    // An early stop leaves the rest zero: undo the fast path's overshoot.
     if pos + 4 < orig_size {
         out[pos..(pos + 8).min(orig_size - 4)].fill(0);
     }
-    // Tail: the last 4 bytes are stored literally.
     for k in 0..4 {
         out[orig_size - 4 + k] = *input.get(i + k).unwrap_or(&0);
     }
+}
+
+#[cfg(test)]
+fn nsc_rle(input: &[u8], orig_size: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    nsc_rle_into(input, orig_size, &mut out);
     out
 }
 
@@ -975,7 +1031,8 @@ mod tests {
         nsc.extend_from_slice(&[0, 0]); // reserved
         nsc.extend_from_slice(&[128, 100, 0]); // Y, Co, Cg planes (raw, 1 byte each)
         let mut dst = vec![0u8; 4];
-        nscodec_region(&nsc, 0, 0, 1, 1, 1, 1, &mut dst).unwrap();
+        let mut scratch = [Vec::new(), Vec::new(), Vec::new()];
+        nscodec_region(&nsc, 0, 0, 1, 1, 1, 1, &mut dst, &mut scratch).unwrap();
         assert_eq!(dst, vec![228, 128, 28, 255]);
     }
 

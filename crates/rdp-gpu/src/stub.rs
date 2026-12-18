@@ -32,4 +32,6 @@ impl Renderer {
     pub fn set_upscaler(&mut self, _mode: crate::Upscaler) {}
 
     pub fn set_sharpen(&mut self, _strength: f32) {}
+
+    pub fn set_wan_enhance(&mut self, _chroma_guide: f32, _deblock: f32) {}
 }

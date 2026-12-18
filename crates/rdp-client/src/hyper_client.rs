@@ -269,17 +269,20 @@ impl ClockSync {
 
 struct Shared {
     socket: UdpSocket,
-    send: Mutex<Session>,
+    send: Session,
     stop: AtomicBool,
     input_ack: AtomicU32,
     clock: Mutex<ClockSync>,
+    /// Atomic mirrors of `clock.rtt_us` and `clock.offset_us` (lock-free reads on UI & rx loops).
+    rtt_us: AtomicU64,
+    offset_us: std::sync::atomic::AtomicI64,
     /// Latest host status: bitrate (kbps) and FEC (‰).
     bitrate_kbps: AtomicU32,
     fec_permille: AtomicU32,
     host_fps: AtomicU32,
     bytes: AtomicU64,
-    /// The stream size the host last reported.
-    size: Mutex<(u32, u32)>,
+    /// The stream size the host last reported (packed `(w << 32) | h`).
+    size_packed: AtomicU64,
     /// Why the stream stopped (set by the receive thread).
     host_bye: AtomicBool,
     /// The host ended the stream because someone there took the PC back
@@ -325,11 +328,19 @@ pub enum Ended {
 
 impl Shared {
     fn send(&self, kind: Kind, body: &[u8]) {
-        // Sealed under the lock, sent outside it (a thread preempted inside
-        // the send mustn't hold up input); the host's replay window accepts
-        // the slight reordering that allows.
-        let packet = self.send.lock().unwrap().seal(kind, body);
+        // Lock-free atomic nonce + seal: zero cross-thread contention.
+        let packet = self.send.seal(kind, body);
         let _ = self.socket.send(&packet);
+    }
+
+    fn size(&self) -> (u32, u32) {
+        let p = self.size_packed.load(Ordering::Relaxed);
+        ((p >> 32) as u32, p as u32)
+    }
+
+    fn set_size(&self, w: u32, h: u32) -> bool {
+        let p = ((w as u64) << 32) | (h as u64);
+        self.size_packed.swap(p, Ordering::Relaxed) != p
     }
 }
 
@@ -428,15 +439,17 @@ pub fn run(window: &Window, renderer: &mut Renderer, link: Link) -> Result<Ended
 
     let shared = Arc::new(Shared {
         socket: link.socket.try_clone()?,
-        send: Mutex::new(link.send),
+        send: link.send,
         stop: AtomicBool::new(false),
         input_ack: AtomicU32::new(0),
         clock: Mutex::new(ClockSync::default()),
+        rtt_us: AtomicU64::new(0),
+        offset_us: std::sync::atomic::AtomicI64::new(0),
         bitrate_kbps: AtomicU32::new(0),
         fec_permille: AtomicU32::new(0),
         host_fps: AtomicU32::new(link.fps),
         bytes: AtomicU64::new(0),
-        size: Mutex::new(link.size),
+        size_packed: AtomicU64::new(((link.size.0 as u64) << 32) | (link.size.1 as u64)),
         host_bye: AtomicBool::new(false),
         takeover: AtomicBool::new(false),
         lost: AtomicBool::new(false),
@@ -547,8 +560,16 @@ pub fn run(window: &Window, renderer: &mut Renderer, link: Link) -> Result<Ended
     let mut decode_us_avg = 5_000u64;
     // Whether a decode backlog is draining (see `rdp_hyper::backlog`).
     let mut behind = rdp_hyper::backlog::Backlog::default();
-    // When the power source was last looked at (see GPU_FOLLOWS_POWER).
+    // When the power source was last looked at (see GPU_FOLLOWS_POWER); also
+    // caches battery state so the UI loop doesn't call GetSystemPowerStatus 3x/iter.
     let mut power_checked = Instant::now();
+    let mut cached_on_battery = crate::net_tune::on_battery();
+    let mut cached_eco_critical = eco_critical();
+    // Cached host_ab switches for the UI loop (refreshed once per second).
+    let mut ui_ab_checked = Instant::now();
+    let mut ab_inputdup = crate::host_ab::ab("inputdup", true);
+    let mut ab_burstok = crate::host_ab::ab("burstok", true);
+    let mut input_pkt_buf = Vec::with_capacity(512);
     // The screen's refresh rate as last told to the host (see Control::Refresh),
     // and when (at which display epoch) it was last read.
     let (mut refresh_sent, mut refresh_hz) = (Instant::now() - Duration::from_secs(10), 0u32);
@@ -575,6 +596,10 @@ pub fn run(window: &Window, renderer: &mut Renderer, link: Link) -> Result<Ended
     }
     // Office or game mode: told to the host now and every second after.
     let (mut office_sent, mut mode_sent) = (crate::window::office_mode(), Instant::now() - Duration::from_secs(2));
+    // Adaptive FP16 NV12 WAN enhancement (`wanenhance`) — read once per stream
+    // so the main loop never locks `host_ab`.
+    let wan_enhance_on = crate::host_ab::ab("wanenhance", true);
+    let mut wan_enhance_set = (0.0f32, 0.0f32);
     // Overlays are drawn over the picture: one that changes is presented even
     // without a new picture (and before the first one).
     let (mut stats_were_on, mut hint_was_on, mut overlay_dirty) = (false, false, true);
@@ -658,7 +683,7 @@ pub fn run(window: &Window, renderer: &mut Renderer, link: Link) -> Result<Ended
         }
         // The host changed resolution: new decoder and framebuffer, then wait
         // for the keyframe the host sends at the new size.
-        let size = *shared.size.lock().unwrap();
+        let size = shared.size();
         if size != (w, h) && size.0 > 0 && size.1 > 0 {
             tracing::info!(width = size.0, height = size.1, "host resolution changed");
             (w, h) = size;
@@ -700,7 +725,7 @@ pub fn run(window: &Window, renderer: &mut Renderer, link: Link) -> Result<Ended
         // or `--hyper-scale` (as Android does): the host fits its desktop to
         // the smaller view on its GPU, and the renderer scales it up here.
         let office_now = crate::window::office_mode();
-        let eco = eco_mode();
+        let eco = cached_on_battery && office_now;
         // The stream's scale (Auto resolution, a pinned `--hyper-scale`): no
         // battery cap — a smaller stream upscaled here read as blurry AND
         // choppy when scrolling (75% on a dying battery, tested).
@@ -726,6 +751,26 @@ pub fn run(window: &Window, renderer: &mut Renderer, link: Link) -> Result<Ended
                 renderer.set_sharpen(sharpen);
             }
             upscale_set = upscale_want;
+        }
+        // Adaptive FP16 NV12 WAN enhancement (`wanenhance`): luma-guided 4:2:0
+        // chroma recovery in office mode or under 12 Mbps, plus subtle edge-preserving
+        // transform-boundary deblocking under 8 Mbps.
+        let enhance_want = if wan_enhance_on {
+            let kbps = shared.bitrate_kbps.load(Ordering::Relaxed);
+            let chroma_guide = if office_now || (kbps > 0 && kbps < 12_000) { 1.0f32 } else { 0.0f32 };
+            let deblock = if kbps > 0 && kbps < 8_000 {
+                // Quantized to 0.05 steps so we don't churn the constant on tiny kbps jitter.
+                ((((8_000 - kbps) as f32 / 6_000.0).clamp(0.0, 0.70) * 20.0).round()) / 20.0
+            } else {
+                0.0
+            };
+            (chroma_guide, deblock)
+        } else {
+            (0.0, 0.0)
+        };
+        if enhance_want != wan_enhance_set {
+            renderer.set_wan_enhance(enhance_want.0, enhance_want.1);
+            wan_enhance_set = enhance_want;
         }
         let view = if renderer.keeps_aspect() { rdp_gpu::fit_rect((w, h), client) } else { (0, 0, client.0, client.1) };
         let raw = window.drain_input();
@@ -821,17 +866,27 @@ pub fn run(window: &Window, renderer: &mut Renderer, link: Link) -> Result<Ended
         // later, and everything unacknowledged only once a round trip — not
         // every unacknowledged event in every packet, which on a slow relayed
         // path is more input than the link carries (see `capped_packets`).
-        let capped = crate::host_ab::ab("inputdup", true);
-        let rtt = Duration::from_micros(shared.clock.lock().unwrap().rtt_us as u64);
+        if ui_ab_checked.elapsed() >= Duration::from_secs(1) {
+            ui_ab_checked = Instant::now();
+            ab_inputdup = crate::host_ab::ab("inputdup", true);
+            ab_burstok = crate::host_ab::ab("burstok", true);
+        }
+        let capped = ab_inputdup;
+        let rtt = Duration::from_micros(shared.rtt_us.load(Ordering::Relaxed));
         let resend_after = if capped { (rtt + rtt / 4 + Duration::from_millis(10)).clamp(Duration::from_millis(15), Duration::from_secs(1)) } else { Duration::from_millis(15) };
         let full = last_full_input_send.elapsed() > resend_after;
         let repeat = capped && input.wants_repeat() && last_input_send.elapsed() >= Duration::from_millis(5);
         if input.has_pending() && (due || full || repeat) {
             // Oldest first; a burst bigger than a packet takes two at a time
             // (the rest follows as the host acknowledges).
-            let packets = if capped && !full { input.capped_packets(2) } else { input.packets(2) };
-            for p in packets {
-                shared.send(Kind::Input, &p);
+            if capped && !full {
+                input.write_capped_packets_into(2, &mut input_pkt_buf, |p| {
+                    shared.send(Kind::Input, p);
+                });
+            } else {
+                input.write_packets_into(2, &mut input_pkt_buf, |p| {
+                    shared.send(Kind::Input, p);
+                });
             }
             last_input_send = Instant::now();
             if full || !capped {
@@ -869,27 +924,31 @@ pub fn run(window: &Window, renderer: &mut Renderer, link: Link) -> Result<Ended
             }
             refresh_sent = Instant::now();
         }
-        // Plugged in or unplugged: decoding and presenting move to the GPU
-        // that suits it, in place (a fresh picture follows; the stream goes on).
-        if GPU_FOLLOWS_POWER.load(Ordering::Relaxed) && power_checked.elapsed() >= Duration::from_secs(3) {
+        // Plugged in or unplugged: refresh cached battery status every 3 s and
+        // move decoding/presenting to the GPU that suits it, in place.
+        if power_checked.elapsed() >= Duration::from_secs(3) {
             power_checked = Instant::now();
-            let display = wants_display_gpu();
-            if display != rdp_gpu::gpu::prefers_display_adapter() {
-                rdp_gpu::gpu::prefer_display_adapter(display);
-                let on = renderer.device_context_clone().and_then(|(d, _)| rdp_gpu::gpu::device_adapter_luid(&d));
-                if on != rdp_gpu::gpu::chosen_adapter_luid() && renderer.rebuild()? {
-                    tracing::info!(display_gpu = rdp_gpu::gpu::prefers_display_adapter(), "power source changed: decoding and presenting moved to the other GPU");
-                    // (The old GPU's picture can't be drawn on the new one,
-                    // and the new renderer holds no panels yet.)
-                    on_screen = None;
-                    panels_set = [None, None];
-                    decoder = Decoder::new(renderer, w, h, codec)?;
-                    awaiting_key = true;
-                    can_repair = false;
-                    shared.ltr_decoded.store(u32::MAX, Ordering::Relaxed);
-                    awaiting_since = Instant::now();
-                    last_key_request = Instant::now() - Duration::from_secs(1);
-                    overlay_dirty = true;
+            cached_on_battery = crate::net_tune::on_battery();
+            cached_eco_critical = eco_critical();
+            if GPU_FOLLOWS_POWER.load(Ordering::Relaxed) {
+                let display = wants_display_gpu();
+                if display != rdp_gpu::gpu::prefers_display_adapter() {
+                    rdp_gpu::gpu::prefer_display_adapter(display);
+                    let on = renderer.device_context_clone().and_then(|(d, _)| rdp_gpu::gpu::device_adapter_luid(&d));
+                    if on != rdp_gpu::gpu::chosen_adapter_luid() && renderer.rebuild()? {
+                        tracing::info!(display_gpu = rdp_gpu::gpu::prefers_display_adapter(), "power source changed: decoding and presenting moved to the other GPU");
+                        // (The old GPU's picture can't be drawn on the new one,
+                        // and the new renderer holds no panels yet.)
+                        on_screen = None;
+                        panels_set = [None, None];
+                        decoder = Decoder::new(renderer, w, h, codec)?;
+                        awaiting_key = true;
+                        can_repair = false;
+                        shared.ltr_decoded.store(u32::MAX, Ordering::Relaxed);
+                        awaiting_since = Instant::now();
+                        last_key_request = Instant::now() - Duration::from_secs(1);
+                        overlay_dirty = true;
+                    }
                 }
             }
         }
@@ -903,7 +962,7 @@ pub fn run(window: &Window, renderer: &mut Renderer, link: Link) -> Result<Ended
         // next clump (see `rdp_hyper::backlog`, the same as Android's).
         // (Host A/B `burstok` off: dropped at once, as before.)
         let backlog = shared.queued.load(Ordering::Relaxed);
-        if !awaiting_key && behind.skip(Instant::now(), backlog, shared.host_fps.load(Ordering::Relaxed), crate::host_ab::ab("burstok", true)) {
+        if !awaiting_key && behind.skip(Instant::now(), backlog, shared.host_fps.load(Ordering::Relaxed), ab_burstok) {
             tracing::info!(backlog, decode_us_avg, "decode backlog; skipping to a fresh keyframe");
             awaiting_key = true;
             last_key_request = Instant::now() - Duration::from_secs(1);
@@ -1004,7 +1063,7 @@ pub fn run(window: &Window, renderer: &mut Renderer, link: Link) -> Result<Ended
         let key_interval = if bad_keyframes > 0 { Duration::from_millis(500) } else { Duration::from_millis(100) };
         // Lost frames: a repair (asked again only after a round trip); a
         // second without one, or a broken decoder: a keyframe.
-        let rtt = Duration::from_micros(shared.clock.lock().unwrap().rtt_us as u64);
+        let rtt = Duration::from_micros(shared.rtt_us.load(Ordering::Relaxed));
         let repair = can_repair && awaiting_since.elapsed() < Duration::from_secs(1);
         let interval = if repair { key_interval.max(rtt * 2) } else { key_interval };
         if awaiting_key && last_key_request.elapsed() > interval {
@@ -1033,8 +1092,8 @@ pub fn run(window: &Window, renderer: &mut Renderer, link: Link) -> Result<Ended
         // may sleep and boost may disengage. Input or a moving picture (any
         // activity) re-arms them, as does coming back from hidden. A dying
         // battery hands them back early.
-        let idle_for = if eco_critical() { Duration::from_secs(60) } else { POWER_IDLE };
-        let battery_idle = crate::net_tune::on_battery() && last_activity.elapsed() >= idle_for;
+        let idle_for = if cached_eco_critical { Duration::from_secs(60) } else { POWER_IDLE };
+        let battery_idle = cached_on_battery && last_activity.elapsed() >= idle_for;
         if battery_idle && awake.is_some() {
             (wifi, boost, awake) = (None, None, None);
             tracing::info!("on battery, stream idle: Wi-Fi and power settings handed back");
@@ -1201,7 +1260,7 @@ pub fn run(window: &Window, renderer: &mut Renderer, link: Link) -> Result<Ended
             overlay_dirty = false;
             if let Some((_, capture_us)) = picture.as_ref().filter(|_| fresh) {
                 shown += 1;
-                let offset = shared.clock.lock().unwrap().offset_us;
+                let offset = shared.offset_us.load(Ordering::Relaxed);
                 let host_now = now_us() as i64 + offset;
                 lat_ms.push((host_now - *capture_us as i64) as f64 / 1000.0);
             }
@@ -1249,7 +1308,7 @@ pub fn run(window: &Window, renderer: &mut Renderer, link: Link) -> Result<Ended
             overlay_dirty = false;
             if let Some(capture_us) = captured {
                 shown += 1;
-                let offset = shared.clock.lock().unwrap().offset_us;
+                let offset = shared.offset_us.load(Ordering::Relaxed);
                 let host_now = now_us() as i64 + offset;
                 lat_ms.push((host_now - capture_us as i64) as f64 / 1000.0);
             }
@@ -1260,7 +1319,7 @@ pub fn run(window: &Window, renderer: &mut Renderer, link: Link) -> Result<Ended
             let secs = report.elapsed().as_secs_f64();
             lat_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
             let p = |q: f64| lat_ms.get(((lat_ms.len().max(1) - 1) as f64 * q) as usize).copied().unwrap_or(0.0);
-            let rtt = shared.clock.lock().unwrap().rtt_us as f64 / 1000.0;
+            let rtt = shared.rtt_us.load(Ordering::Relaxed) as f64 / 1000.0;
             let mbps = shared.bytes.swap(0, Ordering::Relaxed) as f64 * 8.0 / secs / 1e6;
             tracing::info!(
                 target: "perf",
@@ -1817,8 +1876,14 @@ fn receive_loop(
     // lifts the nap for a while. (RDPIO_RX_NAP_BULK=1: nap anyway.)
     let nap_bulk = std::env::var_os("RDPIO_RX_NAP_BULK").is_some();
     let mut bulk_at = Instant::now() - Duration::from_secs(1);
+    let mut rx_ab_checked = Instant::now();
+    let mut ab_fastreconnect = crate::host_ab::ab("fastreconnect", true);
     let mut got = false;
     while !shared.stop.load(Ordering::Relaxed) {
+        if rx_ab_checked.elapsed() >= Duration::from_secs(1) {
+            rx_ab_checked = Instant::now();
+            ab_fastreconnect = crate::host_ab::ab("fastreconnect", true);
+        }
         // (Not through a probe train: the nap would be timed as the link —
         // 1-2 ms on a few KB read a 300 Mbit/s Wi-Fi link as 1-6.)
         let streaming_in = !nap_bulk && bulk_at.elapsed() < Duration::from_millis(250);
@@ -1829,61 +1894,64 @@ fn receive_loop(
         }
         let datagrams = receiver.recv(&socket);
         got = datagrams.as_ref().is_ok_and(|d| d.len() > 0);
-        for d in datagrams.into_iter().flatten() {
-            let n = d.len();
-            // (Opened where it lies in the receive buffer: no copy, no
-            // allocation a packet.)
-            if let Ok((kind, body)) = recv.open_in_place(d) {
-                last_rx = Instant::now();
-                // Started once video comes (a pong or a cursor shape can come
-                // while the host still sets its display up).
-                if matches!(kind, Kind::Video) {
-                    shared.heard.store(true, Ordering::Relaxed);
-                    last_video = last_rx;
-                }
-                match kind {
-                    Kind::Video => {
-                        shared.bytes.fetch_add(n as u64, Ordering::Relaxed);
-                        let now = now_us();
-                        let mut any = false;
-                        for ev in reassembler.push(&body, now) {
-                            if let Event::Frame(f) = &ev {
-                                // Delay from when the host sent the frame (its
-                                // capture time plus its own encode — and any hold
-                                // for frame-rate matching), so host-side time
-                                // doesn't read as network queueing. To its first
-                                // shard: a big frame's own length on the wire
-                                // (a page of new text) isn't a queue either.
-                                let d = f.first_rx_us as i64 - (f.capture_us + f.encode_us as u64) as i64;
-                                delay_min = delay_min.min(d);
-                                delay_sum += d;
-                                delay_n += 1;
-                                shared.queued.fetch_add(1, Ordering::Relaxed);
-                            }
-                            any = true;
-                            if tx.send(ev).is_err() {
-                                return;
-                            }
-                        }
-                        if any {
-                            crate::window::signal_frame();
-                        }
+        if got {
+            // Hoist clock reads outside the coalesced batch loop (1 read per batch
+            // instead of 2 per datagram across 40 coalesced UDP segments).
+            let batch_now = Instant::now();
+            let batch_us = now_us();
+            let mut video_bytes = 0u64;
+            let mut signal_ui = false;
+            for d in datagrams.into_iter().flatten() {
+                let n = d.len();
+                // (Opened where it lies in the receive buffer: no copy, no
+                // allocation a packet.)
+                if let Ok((kind, body)) = recv.open_in_place(d) {
+                    last_rx = batch_now;
+                    // Started once video comes (a pong or a cursor shape can come
+                    // while the host still sets its display up).
+                    if matches!(kind, Kind::Video) {
+                        shared.heard.store(true, Ordering::Relaxed);
+                        last_video = batch_now;
                     }
-                    Kind::Control => match Control::parse(&body) {
-                        Some(Control::Pong { client_us, host_us, .. }) => {
-                            shared.clock.lock().unwrap().sample(client_us, host_us);
-                        }
-                        Some(Control::Status { input_ack, width, height, fps, bitrate_kbps, fec_permille }) => {
-                            shared.input_ack.store(input_ack, Ordering::Relaxed);
-                            let size = (width as u32, height as u32);
-                            if *shared.size.lock().unwrap() != size {
-                                *shared.size.lock().unwrap() = size;
-                                crate::window::signal_frame();
+                    match kind {
+                        Kind::Video => {
+                            video_bytes += n as u64;
+                            for ev in reassembler.push(&body, batch_us) {
+                                if let Event::Frame(f) = &ev {
+                                    // Delay from when the host sent the frame (its
+                                    // capture time plus its own encode — and any hold
+                                    // for frame-rate matching), so host-side time
+                                    // doesn't read as network queueing. To its first
+                                    // shard: a big frame's own length on the wire
+                                    // (a page of new text) isn't a queue either.
+                                    let d = f.first_rx_us as i64 - (f.capture_us + f.encode_us as u64) as i64;
+                                    delay_min = delay_min.min(d);
+                                    delay_sum += d;
+                                    delay_n += 1;
+                                    shared.queued.fetch_add(1, Ordering::Relaxed);
+                                }
+                                signal_ui = true;
+                                if tx.send(ev).is_err() {
+                                    return;
+                                }
                             }
-                            shared.host_fps.store(fps as u32, Ordering::Relaxed);
-                            shared.bitrate_kbps.store(bitrate_kbps, Ordering::Relaxed);
-                            shared.fec_permille.store(fec_permille as u32, Ordering::Relaxed);
                         }
+                        Kind::Control => match Control::parse(&body) {
+                            Some(Control::Pong { client_us, host_us, .. }) => {
+                                let mut c = shared.clock.lock().unwrap();
+                                c.sample(client_us, host_us);
+                                shared.rtt_us.store(c.rtt_us, Ordering::Relaxed);
+                                shared.offset_us.store(c.offset_us, Ordering::Relaxed);
+                            }
+                            Some(Control::Status { input_ack, width, height, fps, bitrate_kbps, fec_permille }) => {
+                                shared.input_ack.store(input_ack, Ordering::Relaxed);
+                                if shared.set_size(width as u32, height as u32) {
+                                    signal_ui = true;
+                                }
+                                shared.host_fps.store(fps as u32, Ordering::Relaxed);
+                                shared.bitrate_kbps.store(bitrate_kbps, Ordering::Relaxed);
+                                shared.fec_permille.store(fec_permille as u32, Ordering::Relaxed);
+                            }
                         Some(Control::Bye) => {
                             shared.host_bye.store(true, Ordering::Relaxed);
                             shared.stop.store(true, Ordering::Relaxed);
@@ -2032,7 +2100,14 @@ fn receive_loop(
                         }
                     }
                     _ => {}
+                    }
                 }
+            }
+            if video_bytes > 0 {
+                shared.bytes.fetch_add(video_bytes, Ordering::Relaxed);
+            }
+            if signal_ui {
+                crate::window::signal_frame();
             }
         }
         // Until the host's video comes, allow for its setup (a virtual monitor
@@ -2041,9 +2116,9 @@ fn receive_loop(
         // (`fastreconnect`: suspect after 1.5 s, dropped after 3 — see
         // rdp_hyper::liveness. This client pings at least once a second.)
         use rdp_hyper::liveness::{verdict, Verdict, PROBE_EVERY};
-        let rtt = Duration::from_micros(shared.clock.lock().unwrap().rtt_us as u64);
+        let rtt = Duration::from_micros(shared.rtt_us.load(Ordering::Relaxed));
         let silent = last_rx.elapsed();
-        match verdict(silent, shared.heard.load(Ordering::Relaxed), false, rtt, crate::host_ab::ab("fastreconnect", true)) {
+        match verdict(silent, shared.heard.load(Ordering::Relaxed), false, rtt, ab_fastreconnect) {
             Verdict::Lost if !shared.stop.load(Ordering::Relaxed) => {
                 tracing::warn!(ms = silent.as_millis() as u64, "nothing from the Hyper host");
                 shared.lost.store(true, Ordering::Relaxed);
@@ -2169,32 +2244,71 @@ const VIEW_SETTLE: Duration = Duration::from_millis(800);
 /// the part of the window that shows the stream (`(x, y, w, h)`: all of it,
 /// or less when the picture keeps its shape in a window of another); the bars
 /// around it clamp to its edges.
-fn map_input(raw: RawInput, view: (u32, u32, u32, u32)) -> Vec<InputEvent> {
+/// Stack-allocated 0..=2 mapped input events (avoids a heap `Vec` on every mouse move / keypress).
+#[derive(Debug, Clone, Copy)]
+struct MappedInput {
+    items: [InputEvent; 2],
+    len: usize,
+}
+
+impl MappedInput {
+    #[inline]
+    fn empty() -> Self {
+        Self { items: [InputEvent::SecureAttention; 2], len: 0 }
+    }
+    #[inline]
+    fn one(a: InputEvent) -> Self {
+        Self { items: [a, InputEvent::SecureAttention], len: 1 }
+    }
+    #[inline]
+    fn two(a: InputEvent, b: InputEvent) -> Self {
+        Self { items: [a, b], len: 2 }
+    }
+}
+
+impl core::ops::Deref for MappedInput {
+    type Target = [InputEvent];
+    #[inline]
+    fn deref(&self) -> &[InputEvent] {
+        &self.items[..self.len]
+    }
+}
+
+impl IntoIterator for MappedInput {
+    type Item = InputEvent;
+    type IntoIter = core::iter::Take<core::array::IntoIter<InputEvent, 2>>;
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.items.into_iter().take(self.len)
+    }
+}
+
+fn map_input(raw: RawInput, view: (u32, u32, u32, u32)) -> MappedInput {
     let abs = |x: i32, y: i32| {
         let (x, y) = norm(x, y, view);
         InputEvent::MouseAbs { x, y }
     };
     let capture = crate::window::capture_mode();
     match raw {
-        RawInput::Key { scancode, extended, down } => vec![InputEvent::Key { scancode, extended, down }],
-        RawInput::Char { code, down } => vec![InputEvent::Char { code, down }],
-        RawInput::MouseMove { x, y } => vec![abs(x, y)],
-        RawInput::MouseRel { dx, dy } => vec![InputEvent::MouseRel {
+        RawInput::Key { scancode, extended, down } => MappedInput::one(InputEvent::Key { scancode, extended, down }),
+        RawInput::Char { code, down } => MappedInput::one(InputEvent::Char { code, down }),
+        RawInput::MouseMove { x, y } => MappedInput::one(abs(x, y)),
+        RawInput::MouseRel { dx, dy } => MappedInput::one(InputEvent::MouseRel {
             dx: dx.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
             dy: dy.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-        }],
+        }),
         RawInput::MouseButton { button, x, y, down } => {
             let b = InputEvent::Button { button, down };
-            if capture { vec![b] } else { vec![abs(x, y), b] }
+            if capture { MappedInput::one(b) } else { MappedInput::two(abs(x, y), b) }
         }
         RawInput::XButton { button, x, y, down } => {
             let b = InputEvent::Button { button: 3 + button, down };
-            if capture { vec![b] } else { vec![abs(x, y), b] }
+            if capture { MappedInput::one(b) } else { MappedInput::two(abs(x, y), b) }
         }
-        RawInput::MouseWheel { delta } => vec![InputEvent::Wheel { delta, horizontal: false }],
-        RawInput::MouseHWheel { delta } => vec![InputEvent::Wheel { delta, horizontal: true }],
+        RawInput::MouseWheel { delta } => MappedInput::one(InputEvent::Wheel { delta, horizontal: false }),
+        RawInput::MouseHWheel { delta } => MappedInput::one(InputEvent::Wheel { delta, horizontal: true }),
         // (Fingers go through `Fingers`, in `run`, where the host takes touch.)
-        RawInput::SyncLockKeys { .. } | RawInput::Touch { .. } | RawInput::FocusLost => Vec::new(),
+        RawInput::SyncLockKeys { .. } | RawInput::Touch { .. } | RawInput::FocusLost => MappedInput::empty(),
     }
 }
 
@@ -3467,7 +3581,7 @@ mod tests {
         assert_eq!(at(1128, 0), at(1128, 118), "the top bar is the top edge");
         assert_eq!(at(1128, 1503).1, 65535, "the bottom bar is the bottom edge");
         // The whole window, as before, when nothing is kept.
-        assert_eq!(super::map_input(RawInput::MouseMove { x: 99, y: 0 }, (0, 0, 100, 100)), vec![InputEvent::MouseAbs { x: 65535, y: 0 }]);
+        assert_eq!(&*super::map_input(RawInput::MouseMove { x: 99, y: 0 }, (0, 0, 100, 100)), &[InputEvent::MouseAbs { x: 65535, y: 0 }]);
     }
 
     /// Fingers on the touch screen: each its own contact on the host from

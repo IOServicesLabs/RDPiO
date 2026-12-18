@@ -23,7 +23,7 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
 use windows::Win32::Media::MediaFoundation::{
-    ICodecAPI, IMFActivate, IMFDXGIBuffer, IMFDXGIDeviceManager, IMFSample, IMFTransform,
+    ICodecAPI, IMFActivate, IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaBuffer, IMFSample, IMFTransform,
     MFCreateDXGIDeviceManager, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
     MFMediaType_Video, MFStartup, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_NV12,
     CODECAPI_AVLowLatencyMode, MFSTARTUP_LITE, MFT_CATEGORY_VIDEO_DECODER,
@@ -181,6 +181,12 @@ pub struct H264Decoder {
     height: u32,
     out_buf_size: usize,
     provides_samples: bool,
+    /// Cached output layout `(stride, coded_h)` refreshed only on init / stream change.
+    cached_layout: (usize, usize),
+    /// Reusable output `(IMFSample, IMFMediaBuffer)` avoiding 3–12 MB allocs per drain iteration.
+    reusable_out: Option<(IMFSample, IMFMediaBuffer)>,
+    /// Reusable input `(IMFSample, IMFMediaBuffer, cap)` avoiding per-frame COM allocs.
+    reusable_in: Option<(IMFSample, IMFMediaBuffer, usize)>,
     /// Tag for the next input unit (used as the MF sample time, echoed onto
     /// the matching output picture).
     next_unit_id: i64,
@@ -258,14 +264,19 @@ impl H264Decoder {
             transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
             transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
 
-            Ok(Self {
+            let mut dec = Self {
                 transform,
                 width,
                 height,
                 out_buf_size,
                 provides_samples,
+                cached_layout: (width as usize, height as usize),
+                reusable_out: None,
+                reusable_in: None,
                 next_unit_id: 0,
-            })
+            };
+            dec.cached_layout = dec.output_layout();
+            Ok(dec)
         }
     }
 
@@ -282,25 +293,28 @@ impl H264Decoder {
             return Ok(Vec::new());
         }
         unsafe {
-            let buffer = MFCreateMemoryBuffer(annex_b.len() as u32)?;
+            let need = annex_b.len();
+            if self.reusable_in.as_ref().is_none_or(|(_, _, cap)| *cap < need) {
+                let cap = need.next_power_of_two().max(64 * 1024);
+                let buffer = MFCreateMemoryBuffer(cap as u32)?;
+                let sample = MFCreateSample()?;
+                sample.AddBuffer(&buffer)?;
+                self.reusable_in = Some((sample, buffer, cap));
+            }
+            let (sample, buffer, _) = self.reusable_in.as_ref().unwrap();
             let mut ptr: *mut u8 = std::ptr::null_mut();
             buffer.Lock(&mut ptr, None, None)?;
             if ptr.is_null() {
                 buffer.Unlock()?;
                 return Err(windows::core::Error::from_thread());
             }
-            std::ptr::copy_nonoverlapping(annex_b.as_ptr(), ptr, annex_b.len());
-            buffer.SetCurrentLength(annex_b.len() as u32)?;
+            std::ptr::copy_nonoverlapping(annex_b.as_ptr(), ptr, need);
+            buffer.SetCurrentLength(need as u32)?;
             buffer.Unlock()?;
 
-            let sample = MFCreateSample()?;
-            sample.AddBuffer(&buffer)?;
-            // The sample time is a pure tag: the MFT echoes it onto the output
-            // picture this unit decodes to, which is what lets the caller pair
-            // pictures with per-unit metadata exactly.
             sample.SetSampleTime(self.next_unit_id)?;
             self.next_unit_id += 1;
-            self.transform.ProcessInput(0, &sample, 0)?;
+            self.transform.ProcessInput(0, sample, 0)?;
 
             self.drain()
         }
@@ -310,13 +324,23 @@ impl H264Decoder {
     unsafe fn drain(&mut self) -> WinResult<Vec<DecodedFrame>> {
         let mut frames = Vec::new();
         loop {
-            // Supply an output sample unless the MFT allocates its own.
+            // Supply a reused output sample unless the MFT allocates its own.
             let out_sample = if self.provides_samples {
                 None
             } else {
-                let b = MFCreateMemoryBuffer(self.out_buf_size as u32)?;
-                let s = MFCreateSample()?;
-                s.AddBuffer(&b)?;
+                let (s, b) = match self.reusable_out.take() {
+                    Some((s, b)) => {
+                        let _ = b.SetCurrentLength(0);
+                        (s, b)
+                    }
+                    None => {
+                        let b = MFCreateMemoryBuffer(self.out_buf_size as u32)?;
+                        let s = MFCreateSample()?;
+                        s.AddBuffer(&b)?;
+                        (s, b)
+                    }
+                };
+                self.reusable_out = Some((s.clone(), b));
                 Some(s)
             };
             let mut out = [MFT_OUTPUT_DATA_BUFFER {
@@ -327,7 +351,6 @@ impl H264Decoder {
             }];
             let mut status = 0u32;
             let result = self.transform.ProcessOutput(0, &mut out, &mut status);
-            // Reclaim the (Manually-dropped) buffer fields regardless of outcome.
             let produced = out[0].pSample.take();
             let _ = out[0].pEvents.take();
 
@@ -341,7 +364,6 @@ impl H264Decoder {
                 }
                 Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => break,
                 Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
-                    // The stream's SPS set the real output type; re-assert NV12.
                     self.reset_output_type()?;
                     continue;
                 }
@@ -351,16 +373,13 @@ impl H264Decoder {
         Ok(frames)
     }
 
-    /// Re-set the NV12 output type after an `MF_E_TRANSFORM_STREAM_CHANGE`. The
-    /// stream's SPS has now told the decoder its real coded size, so we adopt the
-    /// decoder's *own* preferred NV12 output type (which carries that coded size
-    /// and stride) rather than forcing the original size hint — forcing a
-    /// non-macroblock-aligned size is what produced sheared/mis-chroma'd frames.
     unsafe fn reset_output_type(&mut self) -> WinResult<()> {
         adopt_nv12_output_type(&self.transform, self.width, self.height)?;
         let info = self.transform.GetOutputStreamInfo(0)?;
         self.out_buf_size =
             (info.cbSize as usize).max((self.width * self.height * 3 / 2) as usize);
+        self.reusable_out = None;
+        self.cached_layout = self.output_layout();
         Ok(())
     }
 
@@ -394,7 +413,7 @@ impl H264Decoder {
     /// math lives in [`rdp_graphics::yuv::nv12_repack_tight`], which is unit
     /// tested cross-platform).
     unsafe fn read_nv12(&self, sample: &IMFSample) -> WinResult<Option<DecodedFrame>> {
-        let (stride, coded_h) = self.output_layout();
+        let (stride, coded_h) = self.cached_layout;
         let unit_id = sample.GetSampleTime().unwrap_or(-1);
         let buffer = sample.ConvertToContiguousBuffer()?;
         let mut ptr: *mut u8 = std::ptr::null_mut();

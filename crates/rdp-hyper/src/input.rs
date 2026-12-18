@@ -129,12 +129,14 @@ pub const CAPPED_TAIL: usize = 16;
 /// timed full resend ([`InputSender::packets`]) carries it again.
 pub const CAPPED_REPEATS: u8 = 3;
 
+use std::collections::VecDeque;
+
 /// Client side: numbers events and builds packets of everything unacknowledged.
 #[derive(Default)]
 pub struct InputSender {
     /// `(seq, event, packets it went in)` not yet acknowledged by the host,
     /// oldest first.
-    pending: Vec<(u32, InputEvent, u8)>,
+    pending: VecDeque<(u32, InputEvent, u8)>,
     next_seq: u32,
     /// Highest sequence number already put in a packet.
     sent: u32,
@@ -142,17 +144,18 @@ pub struct InputSender {
 
 impl InputSender {
     pub fn new() -> Self {
-        Self { pending: Vec::new(), next_seq: 1, sent: 0 }
+        Self { pending: VecDeque::new(), next_seq: 1, sent: 0 }
     }
 
     /// Queue an event. Consecutive relative moves are merged (the host only
     /// needs their sum), as are absolute moves (only the last counts), while
-    /// they are still unsent.
+    /// they are still unsent. Multi-touch moves coalesce per finger `id` across
+    /// the trailing unsent move run.
     pub fn push(&mut self, ev: InputEvent) {
         let sent = self.sent;
         let unsent = |seq: u32| seq.wrapping_sub(sent) as i32 > 0;
         if let (InputEvent::MouseRel { dx, dy }, Some((seq, InputEvent::MouseRel { dx: px, dy: py }, _))) =
-            (ev, self.pending.last_mut())
+            (ev, self.pending.back_mut())
         {
             if unsent(*seq) {
                 if let (Some(x), Some(y)) = (px.checked_add(dx), py.checked_add(dy)) {
@@ -163,31 +166,39 @@ impl InputSender {
             }
         }
         if let (InputEvent::MouseAbs { .. }, Some((seq, last @ InputEvent::MouseAbs { .. }, _))) =
-            (ev, self.pending.last_mut())
+            (ev, self.pending.back_mut())
         {
             if unsent(*seq) {
                 *last = ev;
                 return;
             }
         }
-        // A finger's moves too (not its down or up).
-        if let (
-            InputEvent::Touch { id, phase: TouchPhase::Move, .. },
-            Some((seq, last @ InputEvent::Touch { phase: TouchPhase::Move, .. }, _)),
-        ) = (ev, self.pending.last_mut())
-        {
-            if unsent(*seq) && matches!(*last, InputEvent::Touch { id: i, .. } if i == id) {
-                *last = ev;
-                return;
+        // Coalesce multi-touch moves per finger `id` across the trailing unsent
+        // Touch::Move run (e.g. alternating id=0, id=1, id=0, id=1).
+        if let InputEvent::Touch { id, phase: TouchPhase::Move, .. } = ev {
+            for (seq, existing, _) in self.pending.iter_mut().rev() {
+                if !unsent(*seq) {
+                    break;
+                }
+                match existing {
+                    InputEvent::Touch { id: eid, phase: TouchPhase::Move, .. } if *eid == id => {
+                        *existing = ev;
+                        return;
+                    }
+                    InputEvent::Touch { phase: TouchPhase::Move, .. } => continue,
+                    _ => break,
+                }
             }
         }
-        self.pending.push((self.next_seq, ev, 0));
+        self.pending.push_back((self.next_seq, ev, 0));
         self.next_seq = self.next_seq.wrapping_add(1);
     }
 
     /// The host has applied everything up to and including `seq`.
     pub fn ack(&mut self, seq: u32) {
-        self.pending.retain(|(s, _, _)| s.wrapping_sub(seq) as i32 > 0);
+        while self.pending.front().is_some_and(|(s, _, _)| s.wrapping_sub(seq) as i32 <= 0) {
+            self.pending.pop_front();
+        }
     }
 
     pub fn has_pending(&self) -> bool {
@@ -196,14 +207,22 @@ impl InputSender {
 
     /// Events queued since the last packet: `None` if none, else whether they
     /// are all pointer motion (which may wait a moment to be merged; a key or
-    /// a button shouldn't).
+    /// a button shouldn't). O(unsent) reverse scan.
     pub fn unsent(&self) -> Option<bool> {
         let sent = self.sent;
-        let mut fresh = self.pending.iter().filter(|(seq, _, _)| seq.wrapping_sub(sent) as i32 > 0).peekable();
-        fresh.peek()?;
-        Some(fresh.all(|(_, e, _)| {
-            matches!(e, InputEvent::MouseRel { .. } | InputEvent::MouseAbs { .. } | InputEvent::Touch { phase: TouchPhase::Move, .. })
-        }))
+        let mut any = false;
+        let mut all_motion = true;
+        for (seq, e, _) in self.pending.iter().rev() {
+            if seq.wrapping_sub(sent) as i32 <= 0 {
+                break;
+            }
+            any = true;
+            if !matches!(e, InputEvent::MouseRel { .. } | InputEvent::MouseAbs { .. } | InputEvent::Touch { phase: TouchPhase::Move, .. }) {
+                all_motion = false;
+                break;
+            }
+        }
+        any.then_some(all_motion)
     }
 
     /// Packet bodies for the unacknowledged events, oldest first, at most
@@ -213,20 +232,24 @@ impl InputSender {
         self.packets_from(0, max_packets)
     }
 
-    /// Like [`Self::packets`], but bounded for a slow, deep-queued path: the
-    /// packets start at the newest [`CAPPED_TAIL`] events, or earlier at any
-    /// event not yet sent [`CAPPED_REPEATS`] times. Every packet carrying
-    /// every unacknowledged event costs, over a relayed 300 ms path with a
-    /// finger moving at 120 Hz, ~36 events a packet, 120 packets a second
-    /// (and two full packets each once a queue holds acks back for seconds:
-    /// over 2 Mbit/s of input on a 1 Mbit/s link — which deepens the queue).
-    /// Bounded, a packet stays under ~130 bytes; an event whose packets were
-    /// all lost waits for the caller's timed full resend instead (the host
-    /// applies nothing past a gap, never out of order).
+    /// Zero-allocation packet writer into caller-owned `buf` (cleared per packet).
+    pub fn write_packets_into(&mut self, max_packets: usize, buf: &mut Vec<u8>, mut emit: impl FnMut(&[u8])) {
+        self.write_packets_from(0, max_packets, buf, &mut emit);
+    }
+
     pub fn capped_packets(&mut self, max_packets: usize) -> Vec<Vec<u8>> {
-        let tail = self.pending.len().saturating_sub(CAPPED_TAIL);
-        let start = self.pending.iter().position(|&(_, _, sends)| sends < CAPPED_REPEATS).map_or(tail, |i| i.min(tail));
+        let start = self.capped_start();
         self.packets_from(start, max_packets)
+    }
+
+    pub fn write_capped_packets_into(&mut self, max_packets: usize, buf: &mut Vec<u8>, mut emit: impl FnMut(&[u8])) {
+        let start = self.capped_start();
+        self.write_packets_from(start, max_packets, buf, &mut emit);
+    }
+
+    fn capped_start(&self) -> usize {
+        let tail = self.pending.len().saturating_sub(CAPPED_TAIL);
+        self.pending.iter().position(|&(_, _, sends)| sends < CAPPED_REPEATS).map_or(tail, |i| i.min(tail))
     }
 
     /// Whether a key, button, character or finger down/up went out in fewer
@@ -234,30 +257,45 @@ impl InputSender {
     /// even with nothing new to send (motion is followed by more motion; a
     /// lone key-up isn't).
     pub fn wants_repeat(&self) -> bool {
-        self.pending.iter().any(|&(_, e, sends)| {
+        self.pending.iter().rev().any(|&(_, e, sends)| {
             (1..CAPPED_REPEATS).contains(&sends)
                 && !matches!(e, InputEvent::MouseRel { .. } | InputEvent::MouseAbs { .. } | InputEvent::Touch { phase: TouchPhase::Move, .. })
         })
     }
 
-    fn packets_from(&mut self, start: usize, max_packets: usize) -> Vec<Vec<u8>> {
-        let mut out = Vec::new();
-        let Some(rest) = self.pending.get_mut(start..) else { return out };
-        for events in rest.chunks_mut(MAX_PER_PACKET).take(max_packets) {
-            let (first, _, _) = events[0];
-            let mut body = Vec::with_capacity(5 + events.len() * 5);
+    fn write_packets_from(&mut self, start: usize, max_packets: usize, body: &mut Vec<u8>, emit: &mut impl FnMut(&[u8])) {
+        let total = self.pending.len();
+        if start >= total || max_packets == 0 {
+            return;
+        }
+        let mut idx = start;
+        let mut emitted = 0usize;
+        while idx < total && emitted < max_packets {
+            let count = (total - idx).min(MAX_PER_PACKET);
+            let first = self.pending[idx].0;
+            body.clear();
+            body.reserve(5 + count * 5);
             body.extend_from_slice(&first.to_le_bytes());
-            body.push(events.len() as u8);
-            for (_, e, sends) in events.iter_mut() {
-                e.write(&mut body);
+            body.push(count as u8);
+            for k in 0..count {
+                let (_, e, sends) = &mut self.pending[idx + k];
+                e.write(body);
                 *sends = sends.saturating_add(1);
             }
-            out.push(body);
-            let (last, _, _) = events[events.len() - 1];
+            let last = self.pending[idx + count - 1].0;
             if last.wrapping_sub(self.sent) as i32 > 0 {
                 self.sent = last;
             }
+            emit(body);
+            idx += count;
+            emitted += 1;
         }
+    }
+
+    fn packets_from(&mut self, start: usize, max_packets: usize) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut body = Vec::new();
+        self.write_packets_from(start, max_packets, &mut body, &mut |b| out.push(b.to_vec()));
         out
     }
 
@@ -284,16 +322,27 @@ impl InputReceiver {
         self.applied
     }
 
-    /// Events from `body` not applied before, in order. Stops at a gap (a
-    /// packet carrying newer events than the next one due): those come again,
-    /// after the missing ones.
-    pub fn receive(&mut self, body: &[u8]) -> Vec<InputEvent> {
+    /// Zero-allocation [`Self::receive`] appending new events into `out`
+    /// with O(1) early-exit for fully duplicate or post-gap packets.
+    pub fn receive_into(&mut self, body: &[u8], out: &mut Vec<InputEvent>) {
+        out.clear();
         let Some(head) = body.get(..5) else {
-            return Vec::new();
+            return;
         };
         let first = u32::from_le_bytes(head[..4].try_into().unwrap());
         let count = head[4] as usize;
-        let mut out = Vec::new();
+        if count == 0 {
+            return;
+        }
+        // O(1) early-exit: packet starts past a gap, or ends at/before `applied`.
+        let next_due = self.applied.wrapping_add(1);
+        if first.wrapping_sub(next_due) as i32 > 0 {
+            return;
+        }
+        let last = first.wrapping_add((count - 1) as u32);
+        if last.wrapping_sub(self.applied) as i32 <= 0 {
+            return;
+        }
         let mut pos = 5;
         for i in 0..count {
             let Some((ev, used)) = InputEvent::read(&body[pos..]) else {
@@ -306,10 +355,18 @@ impl InputReceiver {
                     out.push(ev);
                     self.applied = seq;
                 }
-                d if d > 1 => break, // a gap: never skip an event
-                _ => {}              // applied already
+                d if d > 1 => break,
+                _ => {}
             }
         }
+    }
+
+    /// Events from `body` not applied before, in order. Stops at a gap (a
+    /// packet carrying newer events than the next one due): those come again,
+    /// after the missing ones.
+    pub fn receive(&mut self, body: &[u8]) -> Vec<InputEvent> {
+        let mut out = Vec::new();
+        self.receive_into(body, &mut out);
         out
     }
 }

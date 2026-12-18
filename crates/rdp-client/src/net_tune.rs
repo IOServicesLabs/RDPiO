@@ -136,10 +136,14 @@ pub fn on_battery() -> bool {
     use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
     // (`RDPIO_POWER=battery` or `ac`: as if — for A/B runs of what follows
     // the power source, on whatever cable the test machine has.)
-    match std::env::var("RDPIO_POWER").as_deref() {
-        Ok("battery") => return true,
-        Ok("ac") => return false,
-        _ => {}
+    // Cached once per process: avoids an OS environment-block scan + String alloc per call.
+    static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    if let Some(forced) = *OVERRIDE.get_or_init(|| match std::env::var("RDPIO_POWER").as_deref() {
+        Ok("battery") => Some(true),
+        Ok("ac") => Some(false),
+        _ => None,
+    }) {
+        return forced;
     }
     let mut status = SYSTEM_POWER_STATUS::default();
     unsafe { GetSystemPowerStatus(&mut status) }.is_ok() && status.ACLineStatus == 0

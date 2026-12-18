@@ -113,6 +113,16 @@ pub struct Sender {
     rate_bps: f64,
     tokens: f64,
     last_refill: Option<Instant>,
+    /// Sequence number of the first chunk in `queue` never yet transmitted.
+    next_unsent_seq: u32,
+    /// Number of currently in-flight (sent, !acked, !lost) chunks.
+    in_flight_count: usize,
+    /// Number of chunks currently marked `lost` awaiting resend.
+    lost_count: usize,
+    /// Earliest `sent` timestamp among currently in-flight chunks (skip timeout scan when `now - t < rto`).
+    earliest_sent: Option<Instant>,
+    /// Lowest `tx` among currently in-flight chunks (skip loss scan when `acked_tx < oldest_tx + REORDER`).
+    oldest_in_flight_tx: u64,
 }
 
 impl Default for Sender {
@@ -142,6 +152,11 @@ impl Sender {
             rate_bps: f64::INFINITY,
             tokens: 0.0,
             last_refill: None,
+            next_unsent_seq: 1,
+            in_flight_count: 0,
+            lost_count: 0,
+            earliest_sent: None,
+            oldest_in_flight_tx: u64::MAX,
         }
     }
 
@@ -184,9 +199,28 @@ impl Sender {
 
     /// Queue a message (any size).
     pub fn send(&mut self, msg: &[u8]) {
-        let chunks: Vec<&[u8]> = if msg.is_empty() { vec![&[][..]] } else { msg.chunks(MAX_CHUNK).collect() };
-        let last = chunks.len() - 1;
-        for (i, c) in chunks.into_iter().enumerate() {
+        if msg.is_empty() {
+            let mut body = Vec::with_capacity(6);
+            body.push(TYPE_DATA);
+            body.extend_from_slice(&self.next_seq.to_le_bytes());
+            body.push(1);
+            self.backlog_bytes += body.len();
+            self.queue.push_back(Chunk {
+                seq: self.next_seq,
+                body,
+                sent: None,
+                tx: 0,
+                retries: 0,
+                acked: false,
+                lost: false,
+            });
+            self.next_seq = self.next_seq.wrapping_add(1);
+            return;
+        }
+        let n = msg.len().div_ceil(MAX_CHUNK);
+        let last = n - 1;
+        self.queue.reserve(n);
+        for (i, c) in msg.chunks(MAX_CHUNK).enumerate() {
             let mut body = Vec::with_capacity(6 + c.len());
             body.push(TYPE_DATA);
             body.extend_from_slice(&self.next_seq.to_le_bytes());
@@ -228,14 +262,6 @@ impl Sender {
         }
     }
 
-    /// The chunks within [`Self::span`] of the front (the only ones that may
-    /// be in flight).
-    fn window(&mut self) -> impl Iterator<Item = &mut Chunk> {
-        let front = self.queue.front().map_or(0, |c| c.seq);
-        let span = self.span();
-        self.queue.iter_mut().take_while(move |c| c.seq.wrapping_sub(front) < span)
-    }
-
     /// Halve the window, once per congestion episode (a loss or delay sample
     /// of a transmission sent before the last cut is part of the episode
     /// already paid for).
@@ -255,6 +281,14 @@ impl Sender {
     /// Chunk bodies due to go out now: resends of lost chunks first, then new
     /// ones, within the span, the congestion window and the pacing budget.
     pub fn poll(&mut self, now: Instant) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        self.poll_with(now, |b| out.push(b.to_vec()));
+        out
+    }
+
+    /// Zero-copy [`Self::poll`]: invokes `emit` with each chunk's `&[u8]` body
+    /// without cloning.
+    pub fn poll_with(&mut self, now: Instant, mut emit: impl FnMut(&[u8])) {
         // Refill the pacing bucket (at most ~20 ms of burst).
         if self.rate_bps.is_finite() {
             let dt = self.last_refill.map_or(0.0, |t| now.duration_since(t).as_secs_f64());
@@ -262,35 +296,88 @@ impl Sender {
             self.tokens = (self.tokens + dt * self.rate_bps / 8.0).min(cap);
             self.last_refill = Some(now);
         }
-        // Timeouts (each chunk backs off on its own resends).
+        let Some(front_seq) = self.queue.front().map(|c| c.seq) else {
+            return;
+        };
+        let win_len = (self.span() as usize).min(self.queue.len());
+        let sent_len = (self.next_unsent_seq.wrapping_sub(front_seq) as usize).min(win_len);
+
+        // Timeouts: skip the scan completely when the earliest in-flight chunk
+        // hasn't reached `rto` yet (the 99.9% fast path).
         let rto = self.rto();
-        let mut in_flight = 0.0;
-        let mut lost_tx = None::<u64>;
-        for c in self.window() {
-            if !c.in_flight() {
-                continue;
+        if self.in_flight_count > 0 && self.earliest_sent.is_none_or(|t| now.duration_since(t) >= rto) {
+            let mut lost_tx = None::<u64>;
+            let mut new_earliest = None::<Instant>;
+            let mut new_oldest_tx = u64::MAX;
+            for idx in 0..sent_len {
+                let c = &mut self.queue[idx];
+                if !c.in_flight() {
+                    continue;
+                }
+                if c.sent.is_some_and(|t| now.duration_since(t) >= rto * (1 << c.retries.min(4))) {
+                    c.lost = true;
+                    self.in_flight_count = self.in_flight_count.saturating_sub(1);
+                    self.lost_count += 1;
+                    lost_tx = lost_tx.max(Some(c.tx));
+                } else {
+                    if let Some(t) = c.sent {
+                        new_earliest = Some(new_earliest.map_or(t, |e| e.min(t)));
+                    }
+                    new_oldest_tx = new_oldest_tx.min(c.tx);
+                }
             }
-            if c.sent.is_some_and(|t| now.duration_since(t) >= rto * (1 << c.retries.min(4))) {
-                c.lost = true;
-                lost_tx = lost_tx.max(Some(c.tx));
-            } else {
-                in_flight += 1.0;
+            self.earliest_sent = new_earliest;
+            self.oldest_in_flight_tx = new_oldest_tx;
+            if let Some(tx) = lost_tx {
+                self.on_congestion(tx, Cut::Timeout);
             }
         }
-        if let Some(tx) = lost_tx {
-            self.on_congestion(tx, Cut::Timeout);
-        }
+
         let (cwnd, paced) = (self.cwnd, self.rate_bps.is_finite());
         let mut tokens = self.tokens;
         let mut next_tx = self.next_tx;
-        let mut resent = 0;
-        let mut out = Vec::new();
-        for c in self.window() {
-            if c.acked || (c.sent.is_some() && !c.lost) {
-                continue;
+        let mut resent = 0u64;
+
+        // 1) Resend lost chunks in sequence order (only scanned when `lost_count > 0`).
+        if self.lost_count > 0 {
+            for idx in 0..sent_len {
+                if self.lost_count == 0 || (self.in_flight_count as f64) >= cwnd {
+                    break;
+                }
+                let c = &mut self.queue[idx];
+                if !c.lost || c.acked {
+                    continue;
+                }
+                if paced {
+                    if tokens < c.body.len() as f64 {
+                        self.tokens = tokens;
+                        self.next_tx = next_tx;
+                        self.stats.resent += resent;
+                        return;
+                    }
+                    tokens -= c.body.len() as f64;
+                }
+                c.retries += 1;
+                resent += 1;
+                c.lost = false;
+                self.lost_count -= 1;
+                c.sent = Some(now);
+                c.tx = next_tx;
+                next_tx += 1;
+                self.in_flight_count += 1;
+                self.earliest_sent = Some(self.earliest_sent.map_or(now, |e| e.min(now)));
+                self.oldest_in_flight_tx = self.oldest_in_flight_tx.min(c.tx);
+                emit(&c.body);
             }
-            if in_flight >= cwnd {
-                break;
+        }
+
+        // 2) Send new chunks directly from `next_unsent_seq` — O(chunks_sent)!
+        let mut idx = sent_len;
+        while idx < win_len && (self.in_flight_count as f64) < cwnd {
+            let c = &mut self.queue[idx];
+            if c.acked || c.sent.is_some() {
+                idx += 1;
+                continue;
             }
             if paced {
                 if tokens < c.body.len() as f64 {
@@ -298,44 +385,48 @@ impl Sender {
                 }
                 tokens -= c.body.len() as f64;
             }
-            if c.sent.is_some() {
-                c.retries += 1;
-                resent += 1;
-            }
-            c.lost = false;
             c.sent = Some(now);
             c.tx = next_tx;
             next_tx += 1;
-            in_flight += 1.0;
-            out.push(c.body.clone());
+            self.in_flight_count += 1;
+            self.earliest_sent = Some(self.earliest_sent.map_or(now, |e| e.min(now)));
+            self.oldest_in_flight_tx = self.oldest_in_flight_tx.min(c.tx);
+            let next_seq = c.seq.wrapping_add(1);
+            if next_seq.wrapping_sub(self.next_unsent_seq) as i32 > 0 {
+                self.next_unsent_seq = next_seq;
+            }
+            emit(&c.body);
+            idx += 1;
         }
         self.tokens = tokens;
         self.next_tx = next_tx;
         self.stats.resent += resent;
-        out
     }
 
     /// Fold in an ack body.
     pub fn on_ack(&mut self, body: &[u8], now: Instant) {
         let Some((cum, bits)) = parse_ack(body) else { return };
         self.wide |= bits.len() > BITMAP_BYTES;
-        // Never acknowledges what wasn't sent yet (a confused peer).
         if cum.wrapping_sub(self.next_seq) as i32 >= 0 {
             return;
         }
-        // The freshest round-trip sample: (rtt, transmission).
         let mut sample = None::<(Duration, u64)>;
         let mut newly = 0u32;
         let mut acked_tx = self.acked_tx;
-        let mut take = |c: &Chunk, newly: &mut u32| {
+        let mut popped_oldest = false;
+        let mut take = |c: &Chunk, newly: &mut u32, in_flight: &mut usize, lost_count: &mut usize, oldest_tx: u64| {
             if c.acked || c.sent.is_none() {
                 return;
             }
+            if c.lost {
+                *lost_count = lost_count.saturating_sub(1);
+            } else {
+                *in_flight = in_flight.saturating_sub(1);
+                if c.tx == oldest_tx {
+                    popped_oldest = true;
+                }
+            }
             *newly += 1;
-            // Karn: only a chunk sent once says unambiguously which
-            // transmission arrived — for timing the round trip, and for
-            // judging what was sent before it lost (an ack for a resent
-            // chunk may be for its first copy, which went out long ago).
             if let (0, Some(t)) = (c.retries, c.sent) {
                 acked_tx = acked_tx.max(c.tx);
                 if sample.is_none_or(|(_, tx)| c.tx > tx) {
@@ -343,35 +434,104 @@ impl Sender {
                 }
             }
         };
+        let oldest_tx = self.oldest_in_flight_tx;
         // Cumulative part: pop from the front.
         while self.queue.front().is_some_and(|c| c.seq.wrapping_sub(cum) as i32 <= 0) {
             let c = self.queue.pop_front().unwrap();
             self.backlog_bytes -= c.body.len();
-            take(&c, &mut newly);
+            take(&c, &mut newly, &mut self.in_flight_count, &mut self.lost_count, oldest_tx);
+            let next_after = c.seq.wrapping_add(1);
+            if next_after.wrapping_sub(self.next_unsent_seq) as i32 > 0 {
+                self.next_unsent_seq = next_after;
+            }
         }
-        // Selective part: index straight into the span after `cum`.
+        // Selective part: word-at-a-time SACK bitmap scan (`u64::trailing_zeros`).
         if let Some(front) = self.queue.front().map(|c| c.seq) {
-            for i in 0..(bits.len() as u32 * 8).min(self.span()) {
-                if bits[(i / 8) as usize] & (1 << (i % 8)) == 0 {
-                    continue;
+            let max_bits = (bits.len() as u32 * 8).min(self.span());
+            let mut word_idx = 0usize;
+            while word_idx * 64 < max_bits as usize {
+                let byte_off = word_idx * 8;
+                let mut w = if byte_off + 8 <= bits.len() {
+                    u64::from_le_bytes(bits[byte_off..byte_off + 8].try_into().unwrap())
+                } else {
+                    let mut tmp = [0u8; 8];
+                    let rem = bits.len() - byte_off;
+                    tmp[..rem].copy_from_slice(&bits[byte_off..]);
+                    u64::from_le_bytes(tmp)
+                };
+                let base_bit = (word_idx * 64) as u32;
+                while w != 0 {
+                    let tz = w.trailing_zeros();
+                    w &= w - 1;
+                    let i = base_bit + tz;
+                    if i >= max_bits {
+                        break;
+                    }
+                    let seq = cum.wrapping_add(1).wrapping_add(i);
+                    let Some(c) = self.queue.get_mut(seq.wrapping_sub(front) as usize) else { continue };
+                    if c.seq == seq {
+                        take(c, &mut newly, &mut self.in_flight_count, &mut self.lost_count, oldest_tx);
+                        c.acked = true;
+                        c.lost = false;
+                    }
                 }
-                let seq = cum.wrapping_add(1).wrapping_add(i);
-                let Some(c) = self.queue.get_mut(seq.wrapping_sub(front) as usize) else { continue };
-                if c.seq == seq {
-                    take(c, &mut newly);
-                    c.acked = true;
-                    c.lost = false;
-                }
+                word_idx += 1;
             }
         }
         self.acked_tx = acked_tx;
-        // Loss detection: a chunk sent REORDER transmissions before one that
-        // was acknowledged is lost, not late.
+        if self.in_flight_count == 0 {
+            self.earliest_sent = None;
+            self.oldest_in_flight_tx = u64::MAX;
+        } else if popped_oldest {
+            // Recompute earliest/oldest only when the oldest in-flight chunk was acked,
+            // and only over the sent prefix up to the first non-acked in-flight chunk.
+            self.earliest_sent = None;
+            self.oldest_in_flight_tx = u64::MAX;
+            if let Some(front_seq) = self.queue.front().map(|c| c.seq) {
+                let win_len = (self.span() as usize).min(self.queue.len());
+                let sent_len = (self.next_unsent_seq.wrapping_sub(front_seq) as usize).min(win_len);
+                for idx in 0..sent_len {
+                    let c = &self.queue[idx];
+                    if c.in_flight() {
+                        if let Some(t) = c.sent {
+                            self.earliest_sent = Some(self.earliest_sent.map_or(t, |e| e.min(t)));
+                        }
+                        self.oldest_in_flight_tx = self.oldest_in_flight_tx.min(c.tx);
+                        if c.retries == 0 {
+                            break; // original transmissions are monotonic in tx/sent!
+                        }
+                    }
+                }
+            }
+        }
+        // Loss detection: only scan the sent prefix when `oldest_in_flight_tx + REORDER <= acked_tx`.
         let mut lost_tx = None::<u64>;
-        for c in self.window() {
-            if c.in_flight() && c.tx + REORDER <= acked_tx {
-                c.lost = true;
-                lost_tx = lost_tx.max(Some(c.tx));
+        if self.in_flight_count > 0 && self.oldest_in_flight_tx.saturating_add(REORDER) <= acked_tx {
+            if let Some(front_seq) = self.queue.front().map(|c| c.seq) {
+                let win_len = (self.span() as usize).min(self.queue.len());
+                let sent_len = (self.next_unsent_seq.wrapping_sub(front_seq) as usize).min(win_len);
+                let mut new_oldest = u64::MAX;
+                for idx in 0..sent_len {
+                    let c = &mut self.queue[idx];
+                    if !c.in_flight() {
+                        continue;
+                    }
+                    if c.tx + REORDER <= acked_tx {
+                        c.lost = true;
+                        self.in_flight_count = self.in_flight_count.saturating_sub(1);
+                        self.lost_count += 1;
+                        lost_tx = lost_tx.max(Some(c.tx));
+                    } else {
+                        new_oldest = new_oldest.min(c.tx);
+                        if c.retries == 0 {
+                            break;
+                        }
+                    }
+                }
+                self.oldest_in_flight_tx = new_oldest;
+                if self.in_flight_count == 0 {
+                    self.earliest_sent = None;
+                }
             }
         }
         // Delay: a round trip well above the path's minimum is a queue
@@ -388,7 +548,6 @@ impl Sender {
                 Some(r) => (r * 7 + rtt) / 8,
                 None => rtt,
             });
-            // (Tolerant: one spike moves the smoothed round trip an eighth.)
             let judged = if self.tolerant { self.srtt.unwrap_or(rtt) } else { rtt };
             match self.min_rtt {
                 Some((m, at)) if rtt >= m && now.duration_since(at) < MIN_RTT_WINDOW => {
@@ -399,9 +558,6 @@ impl Sender {
                 _ => self.min_rtt = Some((rtt, now)),
             }
         }
-        // The newest transmission that lost or queued decides whether this is
-        // a new episode (one sent after the last cut) or the one already cut
-        // for.
         let cause = if lost_tx >= queued_tx { Cut::Loss } else { Cut::Delay };
         match lost_tx.max(queued_tx) {
             Some(tx) => self.on_congestion(tx, cause),
@@ -504,14 +660,35 @@ impl Receiver {
         self.first_unacked.get_or_insert(now);
         let ahead = seq.wrapping_sub(self.cum);
         if ahead as i32 <= 0 || ahead > WIDE_SPAN {
-            // A duplicate (our ack was probably lost) or nonsense.
             self.urgent = true;
             return out;
         }
-        if ahead != 1 {
+        // Fast path: in-order chunk (`ahead == 1`) avoids `to_vec()` + BTreeMap churn!
+        if ahead == 1 {
+            self.cum = seq;
+            let data = &body[6..];
+            if self.partial.len() + data.len() > MAX_MESSAGE {
+                self.oversize = true;
+                self.partial = Vec::new();
+            }
+            if !self.oversize {
+                self.partial.extend_from_slice(data);
+            }
+            if last {
+                let msg = std::mem::take(&mut self.partial);
+                if !std::mem::take(&mut self.oversize) {
+                    out.push(msg);
+                }
+                self.urgent = true;
+            }
+            if self.pending.is_empty() {
+                return out;
+            }
+        } else {
             self.urgent = true; // a hole: tell the sender which chunks we have
+            self.pending.entry(seq).or_insert_with(|| (last, body[6..].to_vec()));
+            return out;
         }
-        self.pending.entry(seq).or_insert_with(|| (last, body[6..].to_vec()));
         while let Some((last, data)) = self.pending.remove(&self.cum.wrapping_add(1)) {
             self.cum = self.cum.wrapping_add(1);
             if self.partial.len() + data.len() > MAX_MESSAGE {
@@ -555,23 +732,29 @@ impl Receiver {
         self.unacked = 0;
         self.first_unacked = None;
         self.urgent = false;
-        // As long as the chunks held call for, and one byte past an older
-        // peer's bitmap at least: that says we track [`WIDE_SPAN`].
-        let mut bits = vec![0u8; BITMAP_BYTES + 1];
+        let max_byte = self
+            .pending
+            .keys()
+            .next_back()
+            .map(|&s| {
+                let i = s.wrapping_sub(self.cum.wrapping_add(1));
+                if i < WIDE_SPAN { (i / 8) as usize + 1 } else { BITMAP_BYTES + 1 }
+            })
+            .unwrap_or(BITMAP_BYTES + 1)
+            .max(BITMAP_BYTES + 1);
+        let mut b = vec![0u8; 5 + max_byte];
+        b[0] = TYPE_ACK;
+        b[1..5].copy_from_slice(&self.cum.to_le_bytes());
+        let bits = &mut b[5..];
         for &s in self.pending.keys() {
             let i = s.wrapping_sub(self.cum.wrapping_add(1));
             if i < WIDE_SPAN {
                 let byte = (i / 8) as usize;
-                if byte >= bits.len() {
-                    bits.resize(byte + 1, 0);
+                if byte < bits.len() {
+                    bits[byte] |= 1 << (i % 8);
                 }
-                bits[byte] |= 1 << (i % 8);
             }
         }
-        let mut b = Vec::with_capacity(5 + bits.len());
-        b.push(TYPE_ACK);
-        b.extend_from_slice(&self.cum.to_le_bytes());
-        b.extend_from_slice(&bits);
         Some(b)
     }
 }

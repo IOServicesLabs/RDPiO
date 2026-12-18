@@ -11,6 +11,8 @@
 //! sliding replay window: a captured packet (say, a keystroke) replayed by an
 //! attacker is dropped.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
 
 pub const MAGIC: u8 = 0xD7;
@@ -115,20 +117,26 @@ pub enum OpenError {
 /// Packets this far behind the newest one accepted are still accepted once
 /// (several threads share a session, so wire order isn't sequence order).
 const REPLAY_WINDOW: u64 = 1024;
-const WINDOW_WORDS: usize = (REPLAY_WINDOW / 64) as usize;
+/// Power-of-two ring larger than `REPLAY_WINDOW / 64 + 1` (RFC 6479), so
+/// `recv_top` and `recv_top - (REPLAY_WINDOW - 1)` never share a word.
+const RING_WORDS: usize = 32;
+const RING_MASK: usize = RING_WORDS - 1;
 
 /// One endpoint's half of the encrypted session: seals what it sends and
 /// opens (and replay-checks) what it receives.
+///
+/// Sealing takes `&self` (using an `AtomicU64` sequence counter), so multiple
+/// threads (video, audio, input, control) can seal in parallel with no mutex.
 pub struct Session {
     key: LessSafeKey,
     /// The protocol version agreed at sign-in.
     version: u8,
     send_dir: Direction,
-    send_seq: u64,
-    /// Highest sequence number accepted so far, and a bitmap of the
-    /// [`REPLAY_WINDOW`] below it (bit `i` = `recv_top - i` seen).
+    send_seq: AtomicU64,
+    /// Highest sequence number accepted so far, and an RFC 6479 circular bit
+    /// ring indexed by `(seq >> 6) & RING_MASK`.
     recv_top: u64,
-    recv_window: [u64; WINDOW_WORDS],
+    recv_window: [u64; RING_WORDS],
     recv_any: bool,
 }
 
@@ -141,7 +149,15 @@ impl Session {
     /// A session speaking protocol `version` (as agreed at sign-in).
     pub fn with_version(key: &[u8; 32], send_dir: Direction, version: u8) -> Self {
         let key = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, key).expect("32-byte key"));
-        Self { key, version, send_dir, send_seq: 0, recv_top: 0, recv_window: [0; WINDOW_WORDS], recv_any: false }
+        Self {
+            key,
+            version,
+            send_dir,
+            send_seq: AtomicU64::new(0),
+            recv_top: 0,
+            recv_window: [0; RING_WORDS],
+            recv_any: false,
+        }
     }
 
     /// The protocol version this session speaks.
@@ -149,8 +165,8 @@ impl Session {
         self.version
     }
 
-    /// Seal `body` into a datagram of `kind`.
-    pub fn seal(&mut self, kind: Kind, body: &[u8]) -> Vec<u8> {
+    /// Seal `body` into a datagram of `kind` (lock-free).
+    pub fn seal(&self, kind: Kind, body: &[u8]) -> Vec<u8> {
         let mut out = Vec::with_capacity(HEADER_LEN + body.len() + TAG_LEN);
         self.seal_into(kind, body, &mut out);
         out
@@ -158,16 +174,28 @@ impl Session {
 
     /// [`Session::seal`] appended to `out` (a send batch's buffer, say): the
     /// same datagram, `HEADER_LEN + body.len() + TAG_LEN` bytes after what
-    /// `out` held, encrypted where it lies — no allocation, one copy of the
-    /// body.
-    pub fn seal_into(&mut self, kind: Kind, body: &[u8], out: &mut Vec<u8>) {
-        self.send_seq += 1;
-        let seq = self.send_seq;
+    /// `out` held, encrypted where it lies — no allocation, lock-free, one
+    /// copy of the body.
+    pub fn seal_into(&self, kind: Kind, body: &[u8], out: &mut Vec<u8>) {
+        let seq = self.send_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let sb = seq.to_le_bytes();
+        let header: [u8; HEADER_LEN] = [
+            MAGIC,
+            self.version,
+            kind as u8,
+            0,
+            sb[0],
+            sb[1],
+            sb[2],
+            sb[3],
+            sb[4],
+            sb[5],
+            sb[6],
+            sb[7],
+        ];
         let start = out.len();
         out.reserve(HEADER_LEN + body.len() + TAG_LEN);
-        out.extend_from_slice(&[MAGIC, self.version, kind as u8, 0]);
-        out.extend_from_slice(&seq.to_le_bytes());
-        let header: [u8; HEADER_LEN] = out[start..start + HEADER_LEN].try_into().unwrap();
+        out.extend_from_slice(&header);
         out.extend_from_slice(body);
         let tag = self
             .key
@@ -222,42 +250,39 @@ impl Session {
         Ok((kind, seq))
     }
 
+    #[inline]
     fn fresh(&self, seq: u64) -> bool {
         if !self.recv_any || seq > self.recv_top {
             return true;
         }
-        let back = self.recv_top - seq;
-        back < REPLAY_WINDOW && self.recv_window[(back / 64) as usize] & (1u64 << (back % 64)) == 0
+        if self.recv_top - seq >= REPLAY_WINDOW {
+            return false;
+        }
+        let idx = ((seq >> 6) as usize) & RING_MASK;
+        self.recv_window[idx] & (1u64 << (seq & 63)) == 0
     }
 
+    #[inline]
     fn accept(&mut self, seq: u64) {
         if !self.recv_any {
             self.recv_any = true;
             self.recv_top = seq;
-            self.recv_window = [0; WINDOW_WORDS];
+            self.recv_window = [0; RING_WORDS];
         } else if seq > self.recv_top {
-            self.shift(seq - self.recv_top);
+            let old_word = self.recv_top >> 6;
+            let new_word = seq >> 6;
+            let diff = new_word - old_word;
+            if diff >= RING_WORDS as u64 {
+                self.recv_window = [0; RING_WORDS];
+            } else {
+                for w in 1..=diff {
+                    self.recv_window[((old_word + w) as usize) & RING_MASK] = 0;
+                }
+            }
             self.recv_top = seq;
         }
-        let back = self.recv_top - seq;
-        self.recv_window[(back / 64) as usize] |= 1u64 << (back % 64);
-    }
-
-    /// Age the window by `n` (bit `i` moves to `i + n`).
-    fn shift(&mut self, n: u64) {
-        if n >= REPLAY_WINDOW {
-            self.recv_window = [0; WINDOW_WORDS];
-            return;
-        }
-        let (words, bits) = ((n / 64) as usize, (n % 64) as u32);
-        for w in (0..WINDOW_WORDS).rev() {
-            let at = |i: usize| self.recv_window.get(i).copied().unwrap_or(0);
-            let mut v = if w >= words { at(w - words) << bits } else { 0 };
-            if bits > 0 && w > words {
-                v |= at(w - words - 1) >> (64 - bits);
-            }
-            self.recv_window[w] = v;
-        }
+        let idx = ((seq >> 6) as usize) & RING_MASK;
+        self.recv_window[idx] |= 1u64 << (seq & 63);
     }
 }
 

@@ -128,40 +128,91 @@ impl Playout {
     /// `XFADE_MS`, so the cut is heard as nothing or a soft blur, never a
     /// click. Playback continues seamlessly from the frame before the queue.
     fn splice(&mut self, drop: usize) {
-        let (ch, level, f) = (self.ch, self.level(), frames(XFADE_MS));
-        let lo = drop.saturating_sub(frames(SEARCH_MS)).max(f);
-        let hi = (drop + frames(SEARCH_MS)).min(level.saturating_sub(f));
+        const F: usize = frames(XFADE_MS);
+        const MAX_TAIL: usize = 2 * frames(SEARCH_MS) + F + 1;
+        static HANN: std::sync::OnceLock<[f32; F]> = std::sync::OnceLock::new();
+        let hann = HANN.get_or_init(|| {
+            std::array::from_fn(|i| 0.5 - 0.5 * (std::f32::consts::PI * (i as f32 + 0.5) / F as f32).cos())
+        });
+
+        let (ch, level) = (self.ch, self.level());
+        let lo = drop.saturating_sub(frames(SEARCH_MS)).max(F);
+        let hi = (drop + frames(SEARCH_MS)).min(level.saturating_sub(F));
         if lo > hi {
             let n = drop.min(level);
             self.q.drain(..n * ch);
             self.cut += n as u64;
             return;
         }
-        let mono = |k: usize| (0..ch).map(|c| self.q[k * ch + c]).sum::<f32>();
-        let head: Vec<f32> = (0..f).map(mono).collect();
-        let tail: Vec<f32> = (lo..hi + f).map(mono).collect();
-        // Normalized correlation of the head with each candidate join (the
-        // exact cut point wins ties: digital silence, noise).
-        let score = |k: usize| {
-            let b = &tail[k - lo..k - lo + f];
-            let (dot, energy) = head.iter().zip(b).fold((0.0f32, 0.0f32), |(d, e), (x, y)| (d + x * y, e + y * y));
+        let mut head = [0.0f32; F];
+        let mut tail = [0.0f32; MAX_TAIL];
+        let tail_len = (hi + F) - lo;
+        if ch == 2 {
+            for (i, slot) in head.iter_mut().enumerate() {
+                *slot = self.q[i * 2] + self.q[i * 2 + 1];
+            }
+            for (i, slot) in tail[..tail_len].iter_mut().enumerate() {
+                let idx = (lo + i) * 2;
+                *slot = self.q[idx] + self.q[idx + 1];
+            }
+        } else {
+            for (i, slot) in head.iter_mut().enumerate() {
+                *slot = (0..ch).map(|c| self.q[i * ch + c]).sum();
+            }
+            for (i, slot) in tail[..tail_len].iter_mut().enumerate() {
+                let base = (lo + i) * ch;
+                *slot = (0..ch).map(|c| self.q[base + c]).sum();
+            }
+        }
+
+        // Prefix-sum of squared tail samples gives O(1) window energy for any offset!
+        let mut sq_prefix = [0.0f32; MAX_TAIL + 1];
+        let mut acc = 0.0f32;
+        for i in 0..tail_len {
+            acc += tail[i] * tail[i];
+            sq_prefix[i + 1] = acc;
+        }
+        let score_at = |off: usize| -> f32 {
+            let b = &tail[off..off + F];
+            let dot: f32 = head.iter().zip(b).map(|(x, y)| x * y).sum();
+            let energy = (sq_prefix[off + F] - sq_prefix[off]).max(0.0);
             dot / (energy.sqrt() + 1e-6)
         };
+
         let target = drop.clamp(lo, hi);
-        let mut best = (target, score(target));
-        for k in lo..=hi {
-            let s = score(k);
+        let mut best = (target, score_at(target - lo));
+        // Coarse search at 4x stride (decimated dot product) then full ±4 refinement.
+        let mut best_coarse = (target - lo, best.1);
+        for off in (0..=(hi - lo)).step_by(4) {
+            let mut dot = 0.0f32;
+            let b = &tail[off..off + F];
+            let mut i = 0;
+            while i < F {
+                dot += head[i] * b[i];
+                i += 4;
+            }
+            let energy = (sq_prefix[off + F] - sq_prefix[off]).max(0.0);
+            let s = (dot * 4.0) / (energy.sqrt() + 1e-6);
+            if s > best_coarse.1 + 1e-4 {
+                best_coarse = (off, s);
+            }
+        }
+        let r_lo = best_coarse.0.saturating_sub(4);
+        let r_hi = (best_coarse.0 + 4).min(hi - lo);
+        for off in r_lo..=r_hi {
+            let s = score_at(off);
             if s > best.1 + 1e-4 {
-                best = (k, s);
+                best = (lo + off, s);
             }
         }
         let k = best.0;
-        for i in 0..f {
-            let w = 0.5 - 0.5 * (std::f32::consts::PI * (i as f32 + 0.5) / f as f32).cos();
+        for i in 0..F {
+            let w = hann[i];
+            let inv_w = 1.0 - w;
             for c in 0..ch {
                 let old = self.q[i * ch + c];
                 let new = &mut self.q[(k + i) * ch + c];
-                *new = old * (1.0 - w) + *new * w;
+                *new = old * inv_w + *new * w;
             }
         }
         self.q.drain(..k * ch);
@@ -243,14 +294,19 @@ impl Playout {
     fn copy(&mut self, out: &mut [f32]) -> usize {
         let ch = self.ch;
         let take = (out.len() / ch).min(self.level()) * ch;
-        if take > 0 {
-            for c in 0..ch {
-                self.prev[c] = self.q[take - ch + c];
-            }
+        if take == 0 {
+            return 0;
         }
-        for (o, s) in out.iter_mut().zip(self.q.drain(..take)) {
-            *o = s;
+        for c in 0..ch {
+            self.prev[c] = self.q[take - ch + c];
         }
+        let (s1, s2) = self.q.as_slices();
+        let n1 = take.min(s1.len());
+        out[..n1].copy_from_slice(&s1[..n1]);
+        if n1 < take {
+            out[n1..take].copy_from_slice(&s2[..take - n1]);
+        }
+        drop(self.q.drain(..take));
         take
     }
 
@@ -261,20 +317,26 @@ impl Playout {
         let ch = self.ch;
         let n = out.len() / ch;
         let span = (n as isize + d) as usize;
+        let inv_n = 1.0 / n as f32;
         let (q, prev) = (&self.q, self.prev);
-        // Frame `k - 1` of the queue; 0 is the one played before it.
         let at = |k: usize, c: usize| if k == 0 { prev[c] } else { q[(k - 1) * ch + c] };
+        let mut k = 0usize;
+        let mut rem = 0usize;
         for j in 0..n {
-            let pos = j * span;
-            let (k, t) = (pos / n, (pos % n) as f32 / n as f32);
+            let t = rem as f32 * inv_n;
             for c in 0..ch {
                 out[j * ch + c] = cubic(at(k, c), at(k + 1, c), at(k + 2, c), at(k + 3, c), t);
+            }
+            rem += span;
+            while rem >= n {
+                rem -= n;
+                k += 1;
             }
         }
         for c in 0..ch {
             self.prev[c] = self.q[(span - 1) * ch + c];
         }
-        self.q.drain(..span * ch);
+        drop(self.q.drain(..span * ch));
         n * ch
     }
 }

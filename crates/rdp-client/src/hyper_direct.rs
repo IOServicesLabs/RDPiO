@@ -1258,7 +1258,7 @@ struct Pending {
 pub(crate) struct SignedIn {
     pub addr: SocketAddr,
     pub recv: Session,
-    pub send: Arc<Mutex<Session>>,
+    pub send: Arc<Session>,
     pub fps: u32,
     pub monitors: u32,
     pub codec: rdp_gpu::h264::Codec,
@@ -1461,14 +1461,14 @@ impl SignIn {
         let p = self.pending.remove(&from).unwrap();
         self.lockout.succeed(from.ip());
         tracing::info!(client = %from, update_only = p.protocol == 0, "client signed in with the Hyper password");
-        let send = Arc::new(Mutex::new(Session::with_version(&p.key, Direction::HostToClient, version)));
+        let send = Arc::new(Session::with_version(&p.key, Direction::HostToClient, version));
         if let Some((id, client_us)) = ping {
             let pong = Control::Pong { id, client_us, host_us: qpc_us() };
             // Three copies: the next answer only comes once the stream is set
             // up (seconds), and a client that hears none takes it for a wrong
             // password.
             for _ in 0..3 {
-                let _ = socket.send_to(&send.lock().unwrap().seal(Kind::Control, &pong.to_bytes()), from);
+                let _ = socket.send_to(&send.seal(Kind::Control, &pong.to_bytes()), from);
             }
         }
         Some(SignedIn {
@@ -1583,7 +1583,6 @@ fn serve_update(socket: &UdpSocket, mut client: SignedIn) -> std::io::Result<()>
             Some(p) => p.answer(&msg),
             None => vec![UpdateMsg::Unavailable.to_bytes()],
         };
-        let mut send = send.lock().unwrap();
         for r in replies {
             let _ = socket.send_to(&send.seal(Kind::Update, &r), addr);
         }

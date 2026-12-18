@@ -162,6 +162,15 @@ impl Renderer {
         }
     }
 
+    /// Configure the fused FP16 NV12→RGBA WAN enhancement shader
+    /// (`chroma_guide`, `deblock` in `0.0..=1.0`).
+    pub fn set_wan_enhance(&mut self, chroma_guide: f32, deblock: f32) {
+        match self {
+            Self::D3D11(r) => r.set_wan_enhance(chroma_guide, deblock),
+            Self::D3D12(r) => r.set_wan_enhance(chroma_guide, deblock),
+        }
+    }
+
     /// Resize the swapchain backbuffers to match the client area.
     pub fn resize(&mut self, width: u32, height: u32) -> windows::core::Result<()> {
         match self {
