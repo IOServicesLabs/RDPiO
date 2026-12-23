@@ -338,6 +338,14 @@ pub fn office_mode() -> bool {
 pub fn set_office_mode(on: bool) {
     OFFICE.store(on, Ordering::Relaxed);
 }
+
+/// Pending Ctrl+Shift+R presses (live resolution scale cycle: 100% → 75% → 50%).
+static SCALE_CYCLE: AtomicU32 = AtomicU32::new(0);
+
+/// Number of Ctrl+Shift+R presses since the last call (clears the counter).
+pub fn take_scale_cycle() -> u32 {
+    SCALE_CYCLE.swap(0, Ordering::Relaxed)
+}
 /// Raw-input mouse registration is process-wide and done once.
 static RAW_REGISTERED: AtomicBool = AtomicBool::new(false);
 
@@ -1342,8 +1350,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             const VK_O: usize = 0x4F;
             const VK_K: usize = 0x4B;
             const VK_F: usize = 0x46;
+            const VK_R: usize = 0x52;
             let hotkey = matches!(wparam.0, VK_Q | VK_M)
-                || (matches!(wparam.0, VK_S | VK_O | VK_K | VK_F) && SYSTEM_KEYS_NEED_CAPTURE.load(Ordering::SeqCst));
+                || (matches!(wparam.0, VK_S | VK_O | VK_K | VK_F | VK_R) && SYSTEM_KEYS_NEED_CAPTURE.load(Ordering::SeqCst));
             if down && hotkey && (GetKeyState(VK_CONTROL.0 as i32) as i16) < 0 && (GetKeyState(VK_SHIFT.0 as i32) as i16) < 0 {
                 SWALLOW_UP.store(wparam.0 as isize, Ordering::Relaxed);
                 // A fresh press acts, auto-repeat doesn't (holding Ctrl+Shift+M
@@ -1363,6 +1372,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 }
                 if wparam.0 == VK_O {
                     OFFICE.fetch_xor(true, Ordering::Relaxed);
+                    signal_frame();
+                    return LRESULT(0);
+                }
+                if wparam.0 == VK_R {
+                    SCALE_CYCLE.fetch_add(1, Ordering::Relaxed);
                     signal_frame();
                     return LRESULT(0);
                 }

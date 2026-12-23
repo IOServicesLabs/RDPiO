@@ -62,6 +62,12 @@ pub const TABLE: &[Hotkey] = &[
         Scope::Hyper,
     ),
     key("Ctrl+Shift+O", "Office mode (crisp text) or game mode", "office mode (crisp text) / game", Scope::Hyper),
+    key(
+        "Ctrl+Shift+R",
+        "Live downscale resolution (100% / 75% / 50% with FSR upscale) for higher FPS in fast-twitch games",
+        "resolution scale (100% / 75% / 50%)",
+        Scope::Hyper,
+    ),
     key("Ctrl+Shift+S", "Stats: frame rate, latency, bitrate, loss", "stats", Scope::Hyper),
     Hotkey { keys: "Ctrl+Shift+F", what: "Full screen or a window", hint: "fullscreen / window", scope: Scope::Hyper, in_tab: false },
     key("Ctrl+Alt+F12", "Take the PC back: the stream ends and its own keyboard and screen have it again", "", Scope::Host),
@@ -165,12 +171,13 @@ mod tests {
         assert_eq!(rdp.len(), 3);
         assert!(rdp.iter().all(|l| !l.starts_with("Ctrl+Shift+S")));
         let hyper = hint_lines(true, false);
-        assert_eq!(hyper.len(), 7);
+        assert_eq!(hyper.len(), 8);
         assert!(hyper.iter().any(|l| l.starts_with("Ctrl+Alt+End")));
+        assert!(hyper.iter().any(|l| l.starts_with("Ctrl+Shift+R")));
         assert!(hyper.iter().any(|l| l.starts_with("Ctrl+Shift+F")));
         // (In a Workspace tab Ctrl+Shift+F does nothing.)
         let tab = hint_lines(true, true);
-        assert_eq!(tab.len(), 6);
+        assert_eq!(tab.len(), 7);
         assert!(tab.iter().all(|l| !l.starts_with("Ctrl+Shift+F")));
         assert_eq!(hyper[0], "Ctrl+Shift+Q   quit");
     }

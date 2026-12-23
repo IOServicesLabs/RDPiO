@@ -117,10 +117,10 @@ connection the first time it connects.
 
 The keys below are shown on screen for the first seconds of a session (not
 again after a reconnect): a Remote Desktop session shows Ctrl+Shift+Q,
-Ctrl+Shift+M and Ctrl+Alt+End; a Hyper stream all seven, without
-Ctrl+Shift+F in a Workspace tab. Ctrl+Shift+M, Ctrl+Shift+K and Ctrl+Shift+O
-say on screen for a moment what they did. The launcher's Settings page
-lists the same keys.
+Ctrl+Shift+M and Ctrl+Alt+End; a Hyper stream all eight, without
+Ctrl+Shift+F in a Workspace tab. Ctrl+Shift+M, Ctrl+Shift+K, Ctrl+Shift+O
+and Ctrl+Shift+R say on screen for a moment what they did. The launcher's
+Settings page lists the same keys.
 
 | Key | Action |
 |---|---|
@@ -129,6 +129,7 @@ lists the same keys.
 | Ctrl+Alt+End | Ctrl+Alt+Del on the host (lock screen, security options) |
 | Ctrl+Shift+K | Win, Alt+Tab, Alt+F4, Ctrl+Esc: to the host (the default) or to the laptop (Hyper only) |
 | Ctrl+Shift+O | Office mode on/off: crisp text (see below) or game mode (Hyper only) |
+| Ctrl+Shift+R | Live downscale stream resolution (100% Auto → 75% → 50% with FSR upscale) for higher FPS in fast-twitch games (Hyper only) |
 | Ctrl+Shift+S | Stats overlay: fps, latency, round trip, bitrate, loss (Hyper only; in plain RDP it reaches the remote app) |
 | Ctrl+Shift+F | Fullscreen or a window, on the screen the window is on (Hyper only, not in a Workspace tab; the stream fits the window) |
 

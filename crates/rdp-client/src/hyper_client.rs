@@ -577,6 +577,9 @@ pub fn run(window: &Window, renderer: &mut Renderer, link: Link) -> Result<Ended
     // The window's size, and since when it's been that (see Control::View).
     let (mut view_size, mut view_since) = ((0u32, 0u32), Instant::now());
     let mut view_told = (0u32, 0u32);
+    // Observed native host desktop cap when the host monitor is smaller than
+    // this client window (so Ctrl+Shift+R 75%/50% still scales the stream down).
+    let mut host_cap: Option<(u32, u32)> = None;
     // The upscaler and sharpening last set on the renderer (see `upscale_for`).
     let mut upscale_set: Option<(rdp_gpu::Upscaler, f32)> = None;
     let mut last_title = String::new();
@@ -726,13 +729,51 @@ pub fn run(window: &Window, renderer: &mut Renderer, link: Link) -> Result<Ended
         // the smaller view on its GPU, and the renderer scales it up here.
         let office_now = crate::window::office_mode();
         let eco = cached_on_battery && office_now;
-        // The stream's scale (Auto resolution, a pinned `--hyper-scale`): no
-        // battery cap — a smaller stream upscaled here read as blurry AND
-        // choppy when scrolling (75% on a dying battery, tested).
+        // Ctrl+Shift+R: live resolution downscale cycle (100% Auto → 75% → 50% → 100%).
+        let scale_presses = crate::window::take_scale_cycle();
+        let mut scale_cycled = false;
+        if scale_presses > 0 {
+            for _ in 0..scale_presses {
+                AutoScale::cycle(office_now);
+            }
+            scale_cycled = true;
+        }
+        // The stream's scale (manual hotkey override, Auto resolution, or pinned
+        // `--hyper-scale`): no battery cap — a smaller stream upscaled here read
+        // as blurry AND choppy when scrolling (75% on a dying battery, tested).
         let scale = AutoScale::current(office_now);
-        let view_want = scaled_view(view_size, scale);
-        let view_settled = view_since.elapsed() >= VIEW_SETTLE && view_size.0 >= 320 && view_size.1 >= 200;
-        if view_settled && (view_want != view_told || refresh_sent.elapsed() >= Duration::from_secs(3)) {
+        // Track whether the host desktop itself is smaller than our window at 100%
+        // so downscaling to 75%/50% scales relative to the host's actual pixels.
+        if scale == 100 && view_told == view_size && w > 0 && h > 0 && view_size.0 >= 320 && view_size.1 >= 200 {
+            host_cap = if w < view_size.0 && h < view_size.1 { Some((w, h)) } else { None };
+        }
+        let scale_base = match host_cap {
+            Some((hw, hh)) if scale < 100 => (view_size.0.min(hw), view_size.1.min(hh)),
+            _ => view_size,
+        };
+        let view_want = scaled_view(scale_base, scale);
+        if scale_cycled {
+            let (tw, th) = (view_want.0 & !1, view_want.1 & !1);
+            let manual = SCALE_OVERRIDE.load(Ordering::Relaxed);
+            let msg = if manual == 0 {
+                let pinned = SCALE_PINNED.load(Ordering::Relaxed);
+                if pinned == 0 {
+                    format!("Resolution: 100% Auto ({tw}x{th})")
+                } else {
+                    format!("Resolution: {pinned}% ({tw}x{th})")
+                }
+            } else {
+                let fsr = if !office_now { " - FSR upscale" } else { "" };
+                let px_note = if manual == 50 { ", 1/4 pixels" } else { "" };
+                format!("Resolution: {manual}% ({tw}x{th}{px_note}){fsr}")
+            };
+            tracing::info!(scale, width = tw, height = th, "live resolution scale (Ctrl+Shift+R)");
+            hint = crate::hyper_overlay::panel(&[msg]);
+            hint_until = Instant::now() + Duration::from_secs(3);
+            overlay_dirty = true;
+        }
+        let view_ready = (scale_cycled || view_since.elapsed() >= VIEW_SETTLE) && view_size.0 >= 320 && view_size.1 >= 200;
+        if view_ready && (view_want != view_told || refresh_sent.elapsed() >= Duration::from_secs(3)) {
             let (vw, vh) = (view_want.0.min(u16::MAX as u32) as u16, view_want.1.min(u16::MAX as u32) as u16);
             shared.send(Kind::Control, &Control::View { width: vw, height: vh }.to_bytes());
             if view_want != view_told && view_told != (0, 0) {
@@ -1388,9 +1429,11 @@ pub fn run(window: &Window, renderer: &mut Renderer, link: Link) -> Result<Ended
                     Decoder::Gpu(_) => "GPU",
                     Decoder::Cpu(_) => "CPU",
                 };
+                let scale_now = AutoScale::current(crate::window::office_mode());
+                let scale_tag = if scale_now < 100 { format!(" [{scale_now}%]") } else { String::new() };
                 overlay = crate::hyper_overlay::panel(&[
                     format!(
-                        "Hyper {w}x{h} {} ({decode_kind} decode, {} mode)",
+                        "Hyper {w}x{h}{scale_tag} {} ({decode_kind} decode, {} mode)",
                         codec.name().to_uppercase(),
                         if crate::window::office_mode() { "office" } else { "game" }
                     ),
@@ -1398,7 +1441,7 @@ pub fn run(window: &Window, renderer: &mut Renderer, link: Link) -> Result<Ended
                     format!("rtt {rtt:.1} ms   {mbps:.1} / {} Mbps", shared.bitrate_kbps.load(Ordering::Relaxed) / 1000),
                     format!("fec {}%   lost frames {lost}", shared.fec_permille.load(Ordering::Relaxed) / 10),
                     format!(
-                        "Ctrl+Shift+S hide · Ctrl+Shift+M mouse · Ctrl+Shift+K keys: {}",
+                        "Ctrl+Shift+S hide · R scale · M mouse · K keys: {}",
                         if crate::window::system_keys_to_host() { "host" } else { "this PC" }
                     ),
                 ]);
@@ -1605,11 +1648,31 @@ pub fn set_fast_text(on: bool) {
 /// `--hyper-scale`: the stream's size as a share of the window, pinned (%);
 /// 0: Auto (see [`AutoScale`]).
 static SCALE_PINNED: AtomicU32 = AtomicU32::new(0);
+/// In-session live resolution override from Ctrl+Shift+R (0: none, use Auto or
+/// `--hyper-scale`; else 50, 75, or 100). Persists across reconnects within the
+/// same session process.
+static SCALE_OVERRIDE: AtomicU32 = AtomicU32::new(0);
 
 /// The stream's size: `None` follows the link (Auto, the default), `Some(p)`
 /// keeps it at `p` % of the window (33..=100).
 pub fn set_scale(pinned: Option<u32>) {
     SCALE_PINNED.store(pinned.map_or(0, |p| p.clamp(33, 100)), Ordering::Relaxed);
+    SCALE_OVERRIDE.store(0, Ordering::Relaxed);
+}
+
+/// Next manual scale override when cycling Ctrl+Shift+R (`100% → 75% → 50% → 100%`).
+/// Returns `0` when the cycle lands back on the base (`base_pinned`, or 100% Auto).
+fn next_scale_override(current_override: u32, current_effective: u32, base_pinned: u32) -> u32 {
+    let eff = if current_override != 0 { current_override } else { current_effective };
+    let next = if eff > 75 {
+        75
+    } else if eff > 50 {
+        50
+    } else {
+        100
+    };
+    let base = if base_pinned != 0 { base_pinned } else { 100 };
+    if next == base { 0 } else { next }
 }
 
 /// Auto resolution, as on Android (see `rdp_hyper::autores`): a link that
@@ -1629,6 +1692,10 @@ static AUTO_SCALE: Mutex<Option<AutoScale>> = Mutex::new(None);
 impl AutoScale {
     /// The stream's scale now (% of the window), in this mode.
     fn current(office: bool) -> u32 {
+        let manual = SCALE_OVERRIDE.load(Ordering::Relaxed);
+        if manual != 0 {
+            return manual;
+        }
         let pinned = SCALE_PINNED.load(Ordering::Relaxed);
         if pinned != 0 {
             return pinned;
@@ -1636,9 +1703,30 @@ impl AutoScale {
         AUTO_SCALE.lock().unwrap().as_ref().map_or(100, |a| if office { a.office } else { a.game })
     }
 
+    /// Cycle manual scale override via Ctrl+Shift+R (`100% → 75% → 50% → 100%`).
+    fn cycle(office: bool) -> u32 {
+        let base_pinned = SCALE_PINNED.load(Ordering::Relaxed);
+        let cur_override = SCALE_OVERRIDE.load(Ordering::Relaxed);
+        let cur_effective = Self::current(office);
+        let next = next_scale_override(cur_override, cur_effective, base_pinned);
+        SCALE_OVERRIDE.store(next, Ordering::Relaxed);
+        // When returning to Auto (0), restore the mode's auto scale to 100%
+        // so the user immediately gets full resolution back.
+        if next == 0 && base_pinned == 0 {
+            if let Some(a) = AUTO_SCALE.lock().unwrap().as_mut() {
+                if office {
+                    a.office = 100;
+                } else {
+                    a.game = 100;
+                }
+            }
+        }
+        Self::current(office)
+    }
+
     /// This second's numbers: `Some` when the scale changes (Auto only).
     fn step(sample: &rdp_hyper::autores::Sample, office: bool) -> Option<rdp_hyper::autores::Decision> {
-        if SCALE_PINNED.load(Ordering::Relaxed) != 0 {
+        if SCALE_OVERRIDE.load(Ordering::Relaxed) != 0 || SCALE_PINNED.load(Ordering::Relaxed) != 0 {
             return None;
         }
         let mut guard = AUTO_SCALE.lock().unwrap();
@@ -3821,6 +3909,27 @@ mod tests {
         let released = h.release_all();
         assert_eq!(released, vec![w(false), InputEvent::Button { button: 0, down: false }]);
         assert!(h.release_all().is_empty());
+    }
+
+    #[test]
+    fn scale_hotkey_cycles_100_75_50() {
+        use super::next_scale_override;
+        // Default Auto mode (base_pinned = 0): 100% Auto → 75% → 50% → 0 (100% Auto).
+        assert_eq!(next_scale_override(0, 100, 0), 75);
+        assert_eq!(next_scale_override(75, 75, 0), 50);
+        assert_eq!(next_scale_override(50, 50, 0), 0);
+        // If AutoRes had already lowered to 75%, first press goes straight to 50%.
+        assert_eq!(next_scale_override(0, 75, 0), 50);
+        // If AutoRes had already lowered to 50%, first press restores 100% Auto.
+        assert_eq!(next_scale_override(0, 50, 0), 0);
+        // If started with --hyper-scale 75: 75% → 50% → 100% → 0 (back to 75%).
+        assert_eq!(next_scale_override(0, 75, 75), 50);
+        assert_eq!(next_scale_override(50, 50, 75), 100);
+        assert_eq!(next_scale_override(100, 100, 75), 0);
+        // If started with --hyper-scale 50: 50% → 100% → 75% → 0 (back to 50%).
+        assert_eq!(next_scale_override(0, 50, 50), 100);
+        assert_eq!(next_scale_override(100, 100, 50), 75);
+        assert_eq!(next_scale_override(75, 75, 50), 0);
     }
 }
 

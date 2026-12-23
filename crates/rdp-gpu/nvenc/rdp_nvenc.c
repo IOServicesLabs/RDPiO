@@ -159,12 +159,26 @@ static GUID codec_guid(uint32_t codec) {
     return codec == 2 ? NV_ENC_CODEC_AV1_GUID : codec ? NV_ENC_CODEC_HEVC_GUID : NV_ENC_CODEC_H264_GUID;
 }
 
-static void set_rate(NV_ENC_CONFIG *c, uint32_t bitrate, uint32_t vbv_bytes) {
-    c->rcParams.rateControlMode = NV_ENC_PARAMS_RC_CBR;
-    c->rcParams.averageBitRate = bitrate;
-    c->rcParams.maxBitRate = bitrate;
-    c->rcParams.vbvBufferSize = vbv_bytes * 8;
-    c->rcParams.vbvInitialDelay = vbv_bytes * 8;
+static void set_rate(NV_ENC_CONFIG *c, uint32_t bitrate, uint32_t vbv_bytes, uint32_t quality_mode) {
+    if (quality_mode) {
+        // Office / quality_mode: VBR with a generous 0.5 s VBV so IDR keyframes &
+        // sharp scrolling text aren't crushed into a 2-frame CBR budget.
+        c->rcParams.rateControlMode = NV_ENC_PARAMS_RC_VBR;
+        c->rcParams.averageBitRate = bitrate;
+        c->rcParams.maxBitRate = bitrate + bitrate / 2;
+        uint32_t q_vbv = bitrate / 2;
+        if (q_vbv < vbv_bytes * 8) {
+            q_vbv = vbv_bytes * 8;
+        }
+        c->rcParams.vbvBufferSize = q_vbv;
+        c->rcParams.vbvInitialDelay = q_vbv;
+    } else {
+        c->rcParams.rateControlMode = NV_ENC_PARAMS_RC_CBR;
+        c->rcParams.averageBitRate = bitrate;
+        c->rcParams.maxBitRate = bitrate;
+        c->rcParams.vbvBufferSize = vbv_bytes * 8;
+        c->rcParams.vbvInitialDelay = vbv_bytes * 8;
+    }
 }
 
 // The whole encoder configuration for `preset`: the preset's own (for the
@@ -192,20 +206,7 @@ static int configure(RdpNvenc *s, uint32_t preset, NV_ENC_CONFIG *out, char *err
         fprintf(stderr, "nvenc preset P%u: multiPass %d lookahead %u aq %u temporalAq %u\n", preset, (int)c.rcParams.multiPass,
                 (unsigned)c.rcParams.enableLookahead, (unsigned)c.rcParams.enableAQ, (unsigned)c.rcParams.enableTemporalAQ);
     }
-    set_rate(&c, cfg->bitrate, cfg->vbv_bytes);
-    if (cfg->quality_mode) {
-        // Office / quality_mode: VBR with a generous 0.5 s VBV so IDR keyframes &
-        // sharp scrolling text aren't crushed into a 2-frame CBR budget.
-        c.rcParams.rateControlMode = NV_ENC_PARAMS_RC_VBR;
-        c.rcParams.averageBitRate = cfg->bitrate;
-        c.rcParams.maxBitRate = cfg->bitrate + cfg->bitrate / 2;
-        uint32_t q_vbv = cfg->bitrate / 2;
-        if (q_vbv < cfg->vbv_bytes * 8) {
-            q_vbv = cfg->vbv_bytes * 8;
-        }
-        c.rcParams.vbvBufferSize = q_vbv;
-        c.rcParams.vbvInitialDelay = q_vbv;
-    }
+    set_rate(&c, cfg->bitrate, cfg->vbv_bytes, cfg->quality_mode);
     c.rcParams.zeroReorderDelay = 1;
     if (cfg->qp_map) {
         c.rcParams.qpMapMode = NV_ENC_QP_MAP_DELTA;
@@ -684,7 +685,7 @@ static int reconfigure(RdpNvenc *s, NV_ENC_CONFIG *c, const GUID *preset, char *
 // A new bitrate (and largest frame), in place: no new session, no keyframe.
 int RDP_FN(rdp_nvenc_set_bitrate)(RdpNvenc *s, uint32_t bitrate, uint32_t vbv_bytes, char *err, int errlen) {
     NV_ENC_CONFIG c = s->config;
-    set_rate(&c, bitrate, vbv_bytes);
+    set_rate(&c, bitrate, vbv_bytes, s->cfg.quality_mode);
     int r = reconfigure(s, &c, &s->init.presetGUID, err, errlen, "changing the bitrate");
     if (!r) {
         s->cfg.bitrate = bitrate;

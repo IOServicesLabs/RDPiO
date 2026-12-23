@@ -435,9 +435,10 @@ fn viewed(opts: &HostOptions, view: Option<(u32, u32)>) -> HostOptions {
     HostOptions { fit_to, ..opts.clone() }
 }
 
-/// A new stream size for the client's window at most this often (each is a
-/// pipeline rebuild and a keyframe).
-const VIEW_REBUILD_EVERY: Duration = Duration::from_secs(2);
+/// A new stream size for the client's window at most this often: in-place
+/// stream resize + encoder reopen takes ~7 ms, so hotkey scale cycling
+/// (`Ctrl+Shift+R`) feels instantaneous while window drags still coalesce.
+const VIEW_REBUILD_EVERY: Duration = Duration::from_millis(150);
 
 /// `desktop` scaled down to fit within `screen`, its aspect kept, in even
 /// sizes (4:2:0 video needs them). `None` when it fits already, or for a
@@ -1850,31 +1851,55 @@ fn stream_inner(
                 continue;
             }
         }
-        // The client's window grew or shrank: the stream fits it (scaled on
-        // the GPU, never past the client's screen or this desktop).
+        // The client's window grew or shrank (or the user cycled resolution
+        // scale via Ctrl+Shift+R): the stream fits it (scaled on the GPU, never
+        // past the client's screen or this desktop).
         if shared.view_changed.load(Ordering::Relaxed) && view_followed.elapsed() >= VIEW_REBUILD_EVERY {
             shared.view_changed.store(false, Ordering::Relaxed);
             let view = *shared.view.lock().unwrap();
             let before = stream_size(&viewed(opts, applied_view), device_name);
             applied_view = view;
-            if stream_size(&viewed(opts, view), device_name) != before {
+            let after = stream_size(&viewed(opts, view), device_name);
+            if after != before {
                 view_followed = Instant::now();
                 let t = Instant::now();
                 let bps = shared.rate.lock().unwrap().bitrate_bps();
-                cap.release();
+                // Release references to the old ring textures before resizing
+                // in place on the existing D3D11 device (~7 ms vs ~250 ms full
+                // pipeline rebuild).
+                last_tex = None;
                 enc.release();
-                (*cap, *enc) = match open_or_reopen(device_name, &viewed(opts, applied_view), fps, bps, codec, tuning, on_virtual) {
-                    Ok(p) => p,
-                    Err(e) => return display_gone(e),
-                };
+                let mut in_place = false;
+                if matches!(cap.resize_stream(after), Ok(true)) {
+                    let (w, h) = cap.stream;
+                    match HwEncoder::new_tuned(&cap.device, cap.adapter_luid().ok(), w, h, fps, bps, false, codec, tuning) {
+                        Ok(new_enc) => {
+                            *enc = new_enc;
+                            in_place = true;
+                        }
+                        Err(e) => {
+                            tracing::info!(error = %e, "in-place view resize: encoder reopen failed; rebuilding pipeline");
+                        }
+                    }
+                }
+                if !in_place {
+                    cap.release();
+                    (*cap, *enc) = match open_or_reopen(device_name, &viewed(opts, applied_view), fps, bps, codec, tuning, on_virtual) {
+                        Ok(p) => p,
+                        Err(e) => return display_gone(e),
+                    };
+                }
                 captures = CaptureTimes::default();
                 (last_tex, skipped, last_present_us, credit) = (None, None, None, 1.0);
+                (last_roi_cursor, roi_was_active) = (None, false);
                 perf.rebuilt();
                 resized(&shared, &socket, cap.stream, fps);
                 shared.keyframe.store(true, Ordering::Relaxed);
+                // Nudge a repaint so a still desktop immediately emits a frame at the new size.
+                last_nudge = Instant::now() - Duration::from_secs(1);
                 shared.rate.lock().unwrap().set_resting(resting_bps(office, cap.stream));
                 let ((vw, vh), ms) = (cap.stream, t.elapsed().as_millis() as u64);
-                tracing::info!(width = vw, height = vh, ms, "the client's window changed size; the stream follows");
+                tracing::info!(width = vw, height = vh, ms, in_place, "the client's window changed size; the stream follows");
                 continue;
             }
         }
@@ -2642,7 +2667,7 @@ impl LoopSwitches {
             copy_holds: ab("copyholds", true),
             floor_busy: ab("floorbusy", true),
             clock_high: ab("clockhigh", true),
-            roi_qp: ab("roiqp", true),
+            roi_qp: ab("roiqp", false),
             link_tuning: rdp_gpu::hyper::LinkTuning {
                 vbv_cap: ab("vbvcap", true),
                 preset_follow: ab("presetfollow", false),
@@ -2929,8 +2954,11 @@ fn open_capture_encoder(
     tuning: rdp_gpu::hyper::Tuning,
 ) -> Result<(DesktopCapture, HwEncoder), Box<dyn std::error::Error>> {
     let size = stream_size(opts, device_name);
-    // RDPIO_HYPER_NV12=1 forces our own NV12 conversion (for measurements).
-    if size.is_none() && std::env::var_os("RDPIO_HYPER_NV12").is_none() {
+    // Prefer our single-pass HLSL compute shader BGRA → NV12 path (~0.3–0.9%
+    // 3D GPU at 2560×1600@60 on RTX 4080 SUPER) over NVENC's internal ARGB
+    // CUDA conversion (12–49% 3D GPU + redundant BGRA CopyResource).
+    // Opt-in RDPIO_HYPER_RGB=1 keeps the legacy ARGB path for A/B testing.
+    if size.is_none() && std::env::var("RDPIO_HYPER_RGB").is_ok_and(|v| v.trim() == "1") {
         if let Ok(cap) = DesktopCapture::new_rgb(device_name, 4) {
             let (w, h) = cap.stream;
             match HwEncoder::new_tuned(&cap.device, cap.adapter_luid().ok(), w, h, fps, bps, true, codec, tuning) {
