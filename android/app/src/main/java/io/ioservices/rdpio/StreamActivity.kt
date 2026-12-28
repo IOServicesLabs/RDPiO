@@ -67,10 +67,14 @@ class StreamActivity : Activity() {
     private var showStats = false
     private var mouseLocked = false
     private var keyboardShown = false
-    /** Automatically open/dismiss the soft keyboard when tapping a text input field (skipped with a hardware keyboard). */
+    /** Automatically open the soft keyboard when tapping a text input field (skipped with a hardware keyboard). */
     private var autoKeyboard = true
     /** True when the soft keyboard was opened automatically (so manual menu toggles aren't auto-dismissed). */
     private var keyboardAutoOpened = false
+    /** Timestamp of the last explicit show/hide request (guards against stale pre-animation IME insets). */
+    private var keyboardRequestedAt = 0L
+    /** Timestamp of the last character/key typed from the soft keyboard (prevents auto-dismiss while typing). */
+    private var lastTypedAt = 0L
     /** Host-reported text-input focus (-1 unknown / RDP, 0 no, 1 yes). */
     private var lastHostTextInput = -1
     /** Whether the current remote cursor bitmap matches a Windows I-beam text cursor. */
@@ -171,8 +175,14 @@ class StreamActivity : Activity() {
         root = Root(this)
         root.setOnApplyWindowInsetsListener { v, insets ->
             val imeVisible = insets.isVisible(WindowInsets.Type.ime())
-            keyboardShown = imeVisible
-            if (!imeVisible) keyboardAutoOpened = false
+            // Ignore stale imeVisible=false dispatches while a show request is
+            // still animating in (or on floating keyboards that report no IME inset).
+            if (imeVisible) {
+                keyboardShown = true
+            } else if (SystemClock.uptimeMillis() - keyboardRequestedAt > 650L) {
+                keyboardShown = false
+                keyboardAutoOpened = false
+            }
             v.onApplyWindowInsets(insets)
         }
         video = SurfaceView(this)
@@ -209,7 +219,7 @@ class StreamActivity : Activity() {
         fun onOff(on: Boolean) = if (on) "On" else "Off"
         menu = StreamMenu(root).apply {
             section("Input")
-            item("Keyboard", { onOff(keyboardShown) }) { toggleKeyboard() }
+            item("Keyboard", { onOff(keyboardShown) }, keepOpen = false) { toggleKeyboard() }
             item("Auto keyboard", { onOff(autoKeyboard) }) { toggleAutoKeyboard() }
             item("Lock mouse", { onOff(mouseLocked) }, keepOpen = false) { setMouseLocked(!mouseLocked) }
             item("Fingers", { if (input.fingersAsTouch && input.hostTouch) "Touch" else "Mouse" }) {
@@ -280,6 +290,7 @@ class StreamActivity : Activity() {
         setContentView(root)
         Perf.applyUnbuffered(root, !relaxed())
         hideSystemBars()
+        root.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
         root.isFocusable = true
         root.isFocusableInTouchMode = true
         root.requestFocus()
@@ -495,6 +506,7 @@ class StreamActivity : Activity() {
             KeyCapture.stream = this
             Perf.applyUnbuffered(root, !relaxed())
             hideSystemBars()
+            if (!root.hasFocus()) root.requestFocus()
             // (Android lets an app read the clipboard only while it's in front.)
             sendClipboard()
             if (mouseLocked) root.requestPointerCapture()
@@ -631,10 +643,25 @@ class StreamActivity : Activity() {
         val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
         keyboardShown = show
         keyboardAutoOpened = if (show) auto else false
+        keyboardRequestedAt = SystemClock.uptimeMillis()
         if (show) {
             root.requestFocus()
-            imm.showSoftInput(root, 0)
+            // Post so focus/window state has settled (e.g. after closing StreamMenu),
+            // then invoke both WindowInsetsController (Android 11+) and InputMethodManager
+            // so the soft keyboard reliably opens across Pixel, Samsung One UI, and AOSP.
+            root.post {
+                if (ended || !visible) return@post
+                if (!root.hasFocus()) root.requestFocus()
+                val flags = if (auto) InputMethodManager.SHOW_IMPLICIT else 0
+                window.insetsController?.show(WindowInsets.Type.ime())
+                if (!imm.showSoftInput(root, flags)) {
+                    imm.restartInput(root)
+                    window.insetsController?.show(WindowInsets.Type.ime())
+                    imm.showSoftInput(root, flags)
+                }
+            }
         } else {
+            window.insetsController?.hide(WindowInsets.Type.ime())
             imm.hideSoftInputFromWindow(root.windowToken, 0)
         }
     }
@@ -642,16 +669,8 @@ class StreamActivity : Activity() {
     /** True when a physical keyboard (cover, Bluetooth, USB) is attached and active. */
     private fun hasHardwareKeyboard(): Boolean {
         val cfg = resources.configuration
-        if (cfg.keyboard == Configuration.KEYBOARD_QWERTY &&
+        return cfg.keyboard != Configuration.KEYBOARD_NOKEYS &&
             cfg.hardKeyboardHidden == Configuration.HARDKEYBOARDHIDDEN_NO
-        ) {
-            return true
-        }
-        for (id in InputDevice.getDeviceIds()) {
-            val d = InputDevice.getDevice(id) ?: continue
-            if (!d.isVirtual && d.keyboardType == InputDevice.KEYBOARD_TYPE_ALPHABETIC) return true
-        }
-        return false
     }
 
     /** Called after a clean single-finger tap to correlate text-input focus or I-beam cursor. */
@@ -665,15 +684,16 @@ class StreamActivity : Activity() {
             if (lastHostTextInput >= 0) {
                 if (lastHostTextInput == 1 && !keyboardShown) {
                     setKeyboardVisible(true, auto = true)
-                } else if (lastHostTextInput == 0 && keyboardAutoOpened) {
+                } else if (lastHostTextInput == 0 && keyboardAutoOpened &&
+                    SystemClock.uptimeMillis() - lastTypedAt > 2000L
+                ) {
                     setKeyboardVisible(false, auto = true)
                 }
             } else {
-                // Windows 365 / RDP (or older Hyper host): use I-beam cursor shape.
+                // Windows 365 / RDP (or older Hyper host): open when hovering/tapping an I-beam cursor.
+                // Never auto-close here: Windows hides the cursor on touch, so !ibeam is not a reliable close signal.
                 if (lastCursorIbeam && !keyboardShown) {
                     setKeyboardVisible(true, auto = true)
-                } else if (!lastCursorIbeam && !cursorHidden && keyboardAutoOpened) {
-                    setKeyboardVisible(false, auto = true)
                 }
             }
         }
@@ -887,14 +907,17 @@ class StreamActivity : Activity() {
         val ibeam = head.getOrNull(7) == "1"
         lastCursorIbeam = ibeam
         if (autoKeyboard && !hasHardwareKeyboard()) {
-            val recentTap = SystemClock.uptimeMillis() - lastTapAt < 1500L
+            val now = SystemClock.uptimeMillis()
+            val recentTap = now - lastTapAt < 1500L
             if (textIn >= 0) {
                 if (textIn == 1 && (lastHostTextInput != 1 || recentTap) && !keyboardShown) {
                     setKeyboardVisible(true, auto = true)
-                } else if (textIn == 0 && lastHostTextInput == 1 && keyboardAutoOpened) {
+                } else if (textIn == 0 && lastHostTextInput == 1 && keyboardAutoOpened &&
+                    now - lastTypedAt > 3000L
+                ) {
                     setKeyboardVisible(false, auto = true)
                 }
-            } else if (ibeam && !keyboardShown && SystemClock.uptimeMillis() - lastTapAt < 650L) {
+            } else if (ibeam && !keyboardShown && now - lastTapAt < 650L) {
                 setKeyboardVisible(true, auto = true)
             }
         }
@@ -1153,6 +1176,7 @@ class StreamActivity : Activity() {
         override fun onTouchEvent(e: MotionEvent): Boolean {
             noteInput()
             notePointer(e)
+            if (e.actionMasked == MotionEvent.ACTION_DOWN && !hasFocus()) requestFocus()
             fingerDown = e.actionMasked != MotionEvent.ACTION_UP && e.actionMasked != MotionEvent.ACTION_CANCEL
             if (e.actionMasked == MotionEvent.ACTION_DOWN && newsCame) {
                 // (The poll may be a second away: back to its fastest now, for a held finger.)
@@ -1206,24 +1230,35 @@ class StreamActivity : Activity() {
                 if (keysAsText) 0 else InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
             outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_FULLSCREEN or EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_ACTION_NONE
             return object : BaseInputConnection(this, false) {
-                // A word the keyboard is still composing: typed once it's
-                // committed (or finished), never twice.
+                // Current composing span already echoed live to the PC, so every
+                // keystroke appears immediately even on IMEs (Samsung Keyboard,
+                // Gboard swipe/suggestions) that compose words before committing.
                 private var composing = ""
 
+                private fun replaceComposing(next: CharSequence, keepComposing: Boolean) {
+                    lastTypedAt = SystemClock.uptimeMillis()
+                    val s = next.toString()
+                    var prefix = 0
+                    val limit = min(composing.length, s.length)
+                    while (prefix < limit && composing[prefix] == s[prefix]) prefix++
+                    val del = composing.length - prefix
+                    if (del > 0) repeat(del.coerceAtMost(64)) { tap(67) }
+                    if (prefix < s.length) type(s.substring(prefix))
+                    composing = if (keepComposing) s else ""
+                }
+
                 override fun setComposingText(text: CharSequence, newCursorPosition: Int): Boolean {
-                    composing = text.toString()
+                    replaceComposing(text, keepComposing = true)
                     return true
                 }
 
                 override fun finishComposingText(): Boolean {
-                    if (composing.isNotEmpty()) type(composing)
                     composing = ""
                     return true
                 }
 
                 override fun commitText(text: CharSequence, newCursorPosition: Int): Boolean {
-                    composing = ""
-                    type(text)
+                    replaceComposing(text, keepComposing = false)
                     return true
                 }
 
@@ -1236,18 +1271,25 @@ class StreamActivity : Activity() {
                 }
 
                 override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
-                    if (composing.isNotEmpty()) {
-                        composing = composing.dropLast(beforeLength)
-                        return true
+                    lastTypedAt = SystemClock.uptimeMillis()
+                    if (composing.isNotEmpty() && beforeLength > 0) {
+                        composing = composing.dropLast(beforeLength.coerceAtMost(composing.length))
                     }
                     repeat(beforeLength.coerceAtMost(64)) { tap(67) }
                     repeat(afterLength.coerceAtMost(64)) { tap(112) }
                     return true
                 }
 
-                override fun sendKeyEvent(event: KeyEvent): Boolean = dispatchKeyEvent(event)
+                // Route IME key events to StreamActivity.dispatchKeyEvent (not View.dispatchKeyEvent
+                // on Root, which dropped them before handleKey ever saw them).
+                override fun sendKeyEvent(event: KeyEvent): Boolean {
+                    lastTypedAt = SystemClock.uptimeMillis()
+                    return this@StreamActivity.dispatchKeyEvent(event)
+                }
 
                 override fun performEditorAction(actionCode: Int): Boolean {
+                    lastTypedAt = SystemClock.uptimeMillis()
+                    composing = ""
                     tap(66)
                     return true
                 }

@@ -46,6 +46,8 @@ class StreamMenu(private val root: FrameLayout) {
         clipToOutline = true
         elevation = dp(8).toFloat()
         isVerticalScrollBarEnabled = false
+        isFocusable = false
+        isFocusableInTouchMode = false
         visibility = View.GONE
         addView(list)
     }
@@ -85,6 +87,8 @@ class StreamMenu(private val root: FrameLayout) {
             setPadding(dp(18), 0, dp(18), 0)
             background = RippleDrawable(ColorStateList.valueOf(0x33FFFFFF), null, GradientDrawable().apply { setColor(Color.WHITE) })
             isClickable = true
+            isFocusable = false
+            isFocusableInTouchMode = false
             addView(TextView(ctx).apply {
                 text = label
                 textSize = 15f
@@ -227,6 +231,8 @@ class StreamMenu(private val root: FrameLayout) {
             elevation = dp(6).toFloat()
             contentDescription = "Menu"
             isClickable = true
+            isFocusable = false
+            isFocusableInTouchMode = false
         }
 
         override fun onDraw(c: Canvas) {
