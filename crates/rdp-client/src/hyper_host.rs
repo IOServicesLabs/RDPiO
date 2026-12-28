@@ -1607,6 +1607,10 @@ fn stream_inner(
     let mut top_fps = fps;
     // On battery, a still office desktop trickles slower (`battrickle`).
     let mut battery_trickle = false;
+    // Focused text-input detection for touch clients (Android auto-keyboard):
+    // polled lightly (~100 ms) so tapping a text box pops the soft keyboard.
+    let mut last_text_input: Option<bool> = None;
+    let mut text_input_checked = Instant::now() - Duration::from_secs(1);
     // The loop lives in a closure so every exit — the client leaving, going
     // quiet, or an encoder/capture error — runs the same cleanup below:
     // threads stopped, the client told, the host's audio restored.
@@ -2117,6 +2121,16 @@ fn stream_inner(
                 }
             });
         }
+        if !shared.paused.load(Ordering::Relaxed)
+            && text_input_checked.elapsed() >= Duration::from_millis(100)
+        {
+            text_input_checked = Instant::now();
+            let active = host_text_input_active();
+            if last_text_input != Some(active) {
+                last_text_input = Some(active);
+                link.send(&rdp_hyper::messages::Message::TextInput(active));
+            }
+        }
         let acquired_us = qpc_us();
         // Input that came during the wait: this pass's pace and clock floor
         // were decided before it. In office trickle, the frame it brings goes
@@ -2612,6 +2626,60 @@ fn stream_inner(
         Err(e) => tracing::warn!(error = %e, "Hyper stream failed"),
     }
     result
+}
+
+/// Whether the foreground thread on this Windows host currently has a text
+/// input field focused (active caret, standard edit/terminal window class, or
+/// system I-beam cursor). Used by touch clients (Android) to open/dismiss the
+/// soft keyboard automatically.
+fn host_text_input_active() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetClassNameW, GetCursorInfo, GetGUIThreadInfo, LoadCursorW, CURSORINFO, CURSOR_SHOWING,
+        GUITHREADINFO, GUI_CARETBLINKING, IDC_IBEAM,
+    };
+    unsafe {
+        let mut gui = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        if GetGUIThreadInfo(0, &mut gui).is_ok() {
+            if !gui.hwndCaret.0.is_null() || (gui.flags.0 & GUI_CARETBLINKING.0) != 0 {
+                return true;
+            }
+            if !gui.hwndFocus.0.is_null() {
+                let mut buf = [0u16; 64];
+                let n = GetClassNameW(gui.hwndFocus, &mut buf) as usize;
+                if n > 0 {
+                    let cls = String::from_utf16_lossy(&buf[..n]);
+                    if matches!(
+                        cls.as_str(),
+                        "Edit"
+                            | "SearchEditBox"
+                            | "TextBox"
+                            | "Scintilla"
+                            | "ConsoleWindowClass"
+                            | "CASCADIA_HOSTING_WINDOW_CLASS"
+                    ) || cls.starts_with("RichEdit")
+                        || cls.starts_with("RICHEDIT")
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        let mut ci = CURSORINFO {
+            cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetCursorInfo(&mut ci).is_ok() && (ci.flags.0 & CURSOR_SHOWING.0) != 0 {
+            if let Ok(ibeam) = LoadCursorW(None, IDC_IBEAM) {
+                if !ibeam.0.is_null() && ci.hCursor == ibeam {
+                    return true;
+                }
+            }
+        }
+        false
+    }
 }
 
 /// Capture times of the last few pictures by encode-call index, so an access

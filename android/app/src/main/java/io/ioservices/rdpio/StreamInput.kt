@@ -34,6 +34,8 @@ class StreamInput(private val density: Float) {
     var hostTouch = false
     /** The user's choice (menu): fingers as touch, or as a mouse. */
     var fingersAsTouch = true
+    /** Invoked on a clean single-finger tap (used by auto-keyboard on touch screens). */
+    var onFingerTap: (() -> Unit)? = null
 
     private var buttons = 0
     private var wheelRest = 0f
@@ -212,18 +214,52 @@ class StreamInput(private val density: Float) {
         return if (hostTouch && fingersAsTouch) windowsTouch(e) else fingerMouse(e)
     }
 
+    // Single-finger tap tracking for direct Windows touch mode.
+    private var touchDownAt = 0L
+    private var touchDownX = 0f
+    private var touchDownY = 0f
+    private var touchMoved = false
+    private var touchMulti = false
+
     /** Each finger to the PC as itself. */
     private fun windowsTouch(e: MotionEvent): Boolean {
         val i = e.actionIndex
         // A palm Android rejected after the fact: lifted, not a tap.
         val canceled = Build.VERSION.SDK_INT >= 33 && e.flags and MotionEvent.FLAG_CANCELED != 0
         when (e.actionMasked) {
-            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN ->
+            MotionEvent.ACTION_DOWN -> {
+                touchDownAt = SystemClock.uptimeMillis()
+                touchDownX = e.x
+                touchDownY = e.y
+                touchMoved = false
+                touchMulti = false
                 Native.touch(e.getPointerId(i), 0, nx(e.getX(i)), ny(e.getY(i)))
-            MotionEvent.ACTION_MOVE -> together(e, 1)
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP ->
+            }
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                touchMulti = true
+                Native.touch(e.getPointerId(i), 0, nx(e.getX(i)), ny(e.getY(i)))
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (!touchMulti && !touchMoved && hypot(e.x - touchDownX, e.y - touchDownY) > slop) {
+                    touchMoved = true
+                }
+                together(e, 1)
+            }
+            MotionEvent.ACTION_UP -> {
                 Native.touch(e.getPointerId(i), if (canceled) 3 else 2, nx(e.getX(i)), ny(e.getY(i)))
-            MotionEvent.ACTION_CANCEL -> together(e, 3)
+                if (!canceled && !touchMulti && !touchMoved && touchDownAt != 0L &&
+                    SystemClock.uptimeMillis() - touchDownAt < 450
+                ) {
+                    onFingerTap?.invoke()
+                }
+                touchDownAt = 0L
+            }
+            MotionEvent.ACTION_POINTER_UP ->
+                Native.touch(e.getPointerId(i), if (canceled) 3 else 2, nx(e.getX(i)), ny(e.getY(i)))
+            MotionEvent.ACTION_CANCEL -> {
+                touchDownAt = 0L
+                together(e, 3)
+            }
         }
         return true
     }
@@ -315,6 +351,7 @@ class StreamInput(private val density: Float) {
                     !held -> {
                         Native.button(0, true)
                         Native.button(0, false)
+                        onFingerTap?.invoke()
                     }
                 }
                 downAt = 0L

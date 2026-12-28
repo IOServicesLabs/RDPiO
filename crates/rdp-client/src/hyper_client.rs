@@ -2171,6 +2171,9 @@ fn receive_loop(
                                         crate::hyper_tcp::client_connect(host, port, key, streams, clipboard.clone());
                                     }
                                 }
+                                Message::TextInput(_) => {
+                                    // Desktop Windows always has a hardware keyboard.
+                                }
                                 other => {
                                     if let Some(c) = &clipboard {
                                         c.apply(other);

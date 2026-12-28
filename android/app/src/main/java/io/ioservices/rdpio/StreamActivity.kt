@@ -7,6 +7,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
@@ -66,6 +67,19 @@ class StreamActivity : Activity() {
     private var showStats = false
     private var mouseLocked = false
     private var keyboardShown = false
+    /** Automatically open/dismiss the soft keyboard when tapping a text input field (skipped with a hardware keyboard). */
+    private var autoKeyboard = true
+    /** True when the soft keyboard was opened automatically (so manual menu toggles aren't auto-dismissed). */
+    private var keyboardAutoOpened = false
+    /** Host-reported text-input focus (-1 unknown / RDP, 0 no, 1 yes). */
+    private var lastHostTextInput = -1
+    /** Whether the current remote cursor bitmap matches a Windows I-beam text cursor. */
+    private var lastCursorIbeam = false
+    /** Whether the remote cursor is currently hidden (e.g. Windows hid it during touch). */
+    private var cursorHidden = false
+    /** Last single-finger tap timestamp ([SystemClock.uptimeMillis]) for auto-keyboard correlation. */
+    private var lastTapAt = 0L
+    private var autoKbPending: Runnable? = null
     private var lastClipFromHost: String? = null
     private var lastClipSent: String? = null
     private var wifiLock: WifiManager.WifiLock? = null
@@ -135,6 +149,7 @@ class StreamActivity : Activity() {
         thermal = Perf.Thermal(this)
         keysAsText = getSharedPreferences("settings", MODE_PRIVATE).getBoolean("keysAsText", false)
         captureKeys = getSharedPreferences("settings", MODE_PRIVATE).getBoolean("captureKeys", true)
+        autoKeyboard = getSharedPreferences("settings", MODE_PRIVATE).getBoolean("autoKeyboard", true)
         // (Auto unless a size was picked.)
         gameScale = getSharedPreferences("settings", MODE_PRIVATE).getInt("gameScale", AUTO)
         officeScale = getSharedPreferences("settings", MODE_PRIVATE).getInt("officeScale", AUTO)
@@ -142,7 +157,9 @@ class StreamActivity : Activity() {
         cameraFeed = CameraFeed(this)
         Native.setCameraCount(cameraFeed.count())
         Native.setPermissions(granted(Manifest.permission.RECORD_AUDIO), granted(Manifest.permission.CAMERA))
-        input = StreamInput(resources.displayMetrics.density)
+        input = StreamInput(resources.displayMetrics.density).apply {
+            onFingerTap = { onFingerTap() }
+        }
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         window.setDecorFitsSystemWindows(false)
         window.attributes = window.attributes.apply {
@@ -152,6 +169,12 @@ class StreamActivity : Activity() {
         }
 
         root = Root(this)
+        root.setOnApplyWindowInsetsListener { v, insets ->
+            val imeVisible = insets.isVisible(WindowInsets.Type.ime())
+            keyboardShown = imeVisible
+            if (!imeVisible) keyboardAutoOpened = false
+            v.onApplyWindowInsets(insets)
+        }
         video = SurfaceView(this)
         video.holder.addCallback(object : SurfaceHolder.Callback {
             override fun surfaceCreated(h: SurfaceHolder) = attach(h.surface)
@@ -187,6 +210,7 @@ class StreamActivity : Activity() {
         menu = StreamMenu(root).apply {
             section("Input")
             item("Keyboard", { onOff(keyboardShown) }) { toggleKeyboard() }
+            item("Auto keyboard", { onOff(autoKeyboard) }) { toggleAutoKeyboard() }
             item("Lock mouse", { onOff(mouseLocked) }, keepOpen = false) { setMouseLocked(!mouseLocked) }
             item("Fingers", { if (input.fingersAsTouch && input.hostTouch) "Touch" else "Mouse" }) {
                 input.fingersAsTouch = !input.fingersAsTouch
@@ -531,6 +555,10 @@ class StreamActivity : Activity() {
         streamH = 0
         cursorGen = -1
         clipGen = -1
+        lastHostTextInput = -1
+        lastCursorIbeam = false
+        cursorHidden = false
+        lastTapAt = 0L
         video.visibility = View.GONE
         ui.post {
             video.visibility = View.VISIBLE
@@ -588,11 +616,69 @@ class StreamActivity : Activity() {
         say(if (on) "Mouse locked to the stream (games) — Ctrl+Shift+M frees it" else "Mouse free")
     }
 
-    private fun toggleKeyboard() {
+    private fun toggleKeyboard() = setKeyboardVisible(!keyboardShown, auto = false)
+
+    private fun toggleAutoKeyboard() {
+        autoKeyboard = !autoKeyboard
+        getSharedPreferences("settings", MODE_PRIVATE).edit().putBoolean("autoKeyboard", autoKeyboard).apply()
+        say(
+            if (autoKeyboard) "Auto keyboard on: tapping a text field opens the on-screen keyboard"
+            else "Auto keyboard off: open the keyboard from this menu",
+        )
+    }
+
+    private fun setKeyboardVisible(show: Boolean, auto: Boolean) {
         val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
-        keyboardShown = !keyboardShown
-        root.requestFocus()
-        if (keyboardShown) imm.showSoftInput(root, 0) else imm.hideSoftInputFromWindow(root.windowToken, 0)
+        keyboardShown = show
+        keyboardAutoOpened = if (show) auto else false
+        if (show) {
+            root.requestFocus()
+            imm.showSoftInput(root, 0)
+        } else {
+            imm.hideSoftInputFromWindow(root.windowToken, 0)
+        }
+    }
+
+    /** True when a physical keyboard (cover, Bluetooth, USB) is attached and active. */
+    private fun hasHardwareKeyboard(): Boolean {
+        val cfg = resources.configuration
+        if (cfg.keyboard == Configuration.KEYBOARD_QWERTY &&
+            cfg.hardKeyboardHidden == Configuration.HARDKEYBOARDHIDDEN_NO
+        ) {
+            return true
+        }
+        for (id in InputDevice.getDeviceIds()) {
+            val d = InputDevice.getDevice(id) ?: continue
+            if (!d.isVirtual && d.keyboardType == InputDevice.KEYBOARD_TYPE_ALPHABETIC) return true
+        }
+        return false
+    }
+
+    /** Called after a clean single-finger tap to correlate text-input focus or I-beam cursor. */
+    private fun onFingerTap() {
+        lastTapAt = SystemClock.uptimeMillis()
+        if (!autoKeyboard || hasHardwareKeyboard()) return
+        autoKbPending?.let { ui.removeCallbacks(it) }
+        val check = Runnable {
+            autoKbPending = null
+            if (ended || !visible || !autoKeyboard || hasHardwareKeyboard()) return@Runnable
+            if (lastHostTextInput >= 0) {
+                if (lastHostTextInput == 1 && !keyboardShown) {
+                    setKeyboardVisible(true, auto = true)
+                } else if (lastHostTextInput == 0 && keyboardAutoOpened) {
+                    setKeyboardVisible(false, auto = true)
+                }
+            } else {
+                // Windows 365 / RDP (or older Hyper host): use I-beam cursor shape.
+                if (lastCursorIbeam && !keyboardShown) {
+                    setKeyboardVisible(true, auto = true)
+                } else if (!lastCursorIbeam && !cursorHidden && keyboardAutoOpened) {
+                    setKeyboardVisible(false, auto = true)
+                }
+            }
+        }
+        autoKbPending = check
+        ui.postDelayed(check, 160L)
     }
 
     private fun sendClipboard() {
@@ -663,6 +749,7 @@ class StreamActivity : Activity() {
     private fun updateCursor() {
         val t0 = SystemClock.elapsedRealtimeNanos()
         val raw = Native.cursor()
+        cursorHidden = raw == null
         var how = "made"
         icon = if (raw == null) {
             // Hidden by the PC (a game, a video).
@@ -796,6 +883,22 @@ class StreamActivity : Activity() {
             cursorGen = cg
             updateCursor()
         }
+        val textIn = head.getOrNull(6)?.toIntOrNull() ?: -1
+        val ibeam = head.getOrNull(7) == "1"
+        lastCursorIbeam = ibeam
+        if (autoKeyboard && !hasHardwareKeyboard()) {
+            val recentTap = SystemClock.uptimeMillis() - lastTapAt < 1500L
+            if (textIn >= 0) {
+                if (textIn == 1 && (lastHostTextInput != 1 || recentTap) && !keyboardShown) {
+                    setKeyboardVisible(true, auto = true)
+                } else if (textIn == 0 && lastHostTextInput == 1 && keyboardAutoOpened) {
+                    setKeyboardVisible(false, auto = true)
+                }
+            } else if (ibeam && !keyboardShown && SystemClock.uptimeMillis() - lastTapAt < 650L) {
+                setKeyboardVisible(true, auto = true)
+            }
+        }
+        lastHostTextInput = textIn
         val clg = head.getOrNull(4)?.toLongOrNull() ?: 0
         if (clg != clipGen) {
             clipGen = clg

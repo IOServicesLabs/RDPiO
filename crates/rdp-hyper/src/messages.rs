@@ -43,6 +43,11 @@ pub enum Message {
     /// `streams`: how many connections the client opens (one each says
     /// hello); a copy is striped over them.
     BulkTcp { port: u16, key: [u8; crate::bulk_tcp::KEY_LEN], streams: u8 },
+    /// Host → client: whether the focused control on the host accepts text
+    /// input (caret / Edit control / I-beam cursor). Touch clients (Android)
+    /// use this to open/dismiss the soft keyboard automatically; older clients
+    /// ignore the unknown tag cleanly.
+    TextInput(bool),
 }
 
 /// One copied file or folder; `name` is relative to the copy (backslashes).
@@ -57,7 +62,7 @@ impl Message {
     /// Which lane carries this message.
     pub fn lane(&self) -> Lane {
         match self {
-            Self::CursorShape { .. } | Self::CursorVisible(_) => Lane::Urgent,
+            Self::CursorShape { .. } | Self::CursorVisible(_) | Self::TextInput(_) => Lane::Urgent,
             _ => Lane::Bulk,
         }
     }
@@ -106,6 +111,7 @@ impl Message {
                 o.extend_from_slice(key);
                 o.push(*streams);
             }
+            Self::TextInput(v) => o.extend_from_slice(&[8, *v as u8]),
         }
     }
 
@@ -138,6 +144,7 @@ impl Message {
                 key: b.get(3..3 + crate::bulk_tcp::KEY_LEN)?.try_into().ok()?,
                 streams: b.get(3 + crate::bulk_tcp::KEY_LEN).copied().unwrap_or(1).clamp(1, crate::bulk_tcp::MAX_STREAMS),
             },
+            8 => Self::TextInput(*b.get(1)? != 0),
             _ => return None,
         })
     }
@@ -160,6 +167,8 @@ mod tests {
                 entries: vec![FileEntry { name: "dir\\a.txt".into(), size: 5, is_dir: false }],
             },
             Message::FileChunk { transfer: 3, index: 0, offset: 0, data: b"hello".to_vec() },
+            Message::TextInput(true),
+            Message::TextInput(false),
         ] {
             assert_eq!(Message::parse(&m.to_bytes()), Some(m.clone()));
             // Appended after what's there, the same bytes.

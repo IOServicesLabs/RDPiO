@@ -32,6 +32,7 @@ struct Shared {
     cursor: Mutex<Option<Cursor>>,
     cursor_visible: AtomicBool,
     cursor_gen: AtomicU32,
+    cursor_ibeam: AtomicBool,
     clipboard_in: Mutex<Option<String>>,
     clipboard_gen: AtomicU32,
     /// The tablet's clipboard text, for the session.
@@ -105,8 +106,11 @@ impl FrameSink for NetSink {
             CursorUpdate::Default => {
                 *self.0.cursor.lock().unwrap() = None;
                 self.0.cursor_visible.store(true, Ordering::Relaxed);
+                self.0.cursor_ibeam.store(false, Ordering::Relaxed);
             }
             CursorUpdate::Shape { width, height, hot_x, hot_y, rgba } => {
+                let ibeam = rdp_graphics::pointer::is_ibeam_cursor(width, height, hot_x, hot_y, &rgba);
+                self.0.cursor_ibeam.store(ibeam, Ordering::Relaxed);
                 *self.0.cursor.lock().unwrap() = Some(Cursor { width, height, hot_x, hot_y, rgba });
                 self.0.cursor_visible.store(true, Ordering::Relaxed);
             }
@@ -137,6 +141,7 @@ impl RdpSession {
             cursor: Mutex::new(None),
             cursor_visible: AtomicBool::new(true),
             cursor_gen: AtomicU32::new(0),
+            cursor_ibeam: AtomicBool::new(false),
             clipboard_in: Mutex::new(None),
             clipboard_gen: AtomicU32::new(0),
             clipboard_out: Mutex::new(None),
@@ -478,13 +483,14 @@ impl RdpSession {
             *stats = (std::time::Instant::now(), shown, format!("Windows 365 · {w}x{h} · {fps:.0} fps\ncompose {compose:.1} ms a frame  screen copy {copied:.1} MB/s"));
         }
         format!(
-            "{}|{}|{}|{}|{}|{}\n{}",
+            "{}|{}|{}|{}|{}|{}|-1|{}\n{}",
             self.shared.state.lock().unwrap(),
             w,
             h,
             self.shared.cursor_gen.load(Ordering::Relaxed),
             self.shared.clipboard_gen.load(Ordering::Relaxed),
             session::rdpei_active() as u8,
+            self.shared.cursor_ibeam.load(Ordering::Relaxed) as u8,
             stats.2
         )
     }

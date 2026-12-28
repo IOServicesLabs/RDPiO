@@ -391,6 +391,9 @@ pub struct Client {
     pub cursor: Mutex<Option<Cursor>>,
     pub cursor_visible: AtomicBool,
     pub cursor_gen: AtomicU32,
+    pub cursor_ibeam: AtomicBool,
+    /// Host-reported text-input focus: `-1` unknown (older host), `0` no, `1` yes.
+    pub text_input: std::sync::atomic::AtomicI8,
     pub clipboard: Mutex<Option<String>>,
     pub clipboard_gen: AtomicU32,
     pub notice: Mutex<Option<String>>,
@@ -493,6 +496,8 @@ impl Client {
             cursor: Mutex::new(None),
             cursor_visible: AtomicBool::new(true),
             cursor_gen: AtomicU32::new(0),
+            cursor_ibeam: AtomicBool::new(false),
+            text_input: std::sync::atomic::AtomicI8::new(-1),
             clipboard: Mutex::new(None),
             clipboard_gen: AtomicU32::new(0),
             notice: Mutex::new(None),
@@ -933,6 +938,8 @@ impl Client {
     fn on_message(&self, m: Message) {
         match m {
             Message::CursorShape { width, height, hot_x, hot_y, rgba } => {
+                let ibeam = rdp_graphics::pointer::is_ibeam_cursor(width, height, hot_x, hot_y, &rgba);
+                self.cursor_ibeam.store(ibeam, Ordering::Relaxed);
                 *self.cursor.lock().unwrap() = Some(Cursor { width, height, hot_x, hot_y, rgba });
                 self.cursor_visible.store(true, Ordering::Relaxed);
                 self.cursor_gen.fetch_add(1, Ordering::Relaxed);
@@ -941,6 +948,10 @@ impl Client {
             Message::CursorVisible(v) => {
                 self.cursor_visible.store(v, Ordering::Relaxed);
                 self.cursor_gen.fetch_add(1, Ordering::Relaxed);
+                crate::notify::poke();
+            }
+            Message::TextInput(on) => {
+                self.text_input.store(if on { 1 } else { 0 }, Ordering::Relaxed);
                 crate::notify::poke();
             }
             Message::ClipboardText(t) => {
@@ -1576,17 +1587,20 @@ impl Client {
     }
 
     /// For the app: `state|width|height|cursor generation|clipboard
-    /// generation|host takes touch (1/0)` then a newline and the stats.
+    /// generation|host takes touch (1/0)|text input (-1/0/1)|cursor ibeam (0/1)`
+    /// then a newline and the stats.
     pub fn status(&self) -> String {
         let (size, touch) = self.link.read().unwrap().as_ref().map_or(((0, 0), false), |l| (*l.size.lock().unwrap(), l.touch));
         format!(
-            "{}|{}|{}|{}|{}|{}\n{}",
+            "{}|{}|{}|{}|{}|{}|{}|{}\n{}",
             self.state.lock().unwrap(),
             size.0,
             size.1,
             self.cursor_gen.load(Ordering::Relaxed),
             self.clipboard_gen.load(Ordering::Relaxed),
             touch as u8,
+            self.text_input.load(Ordering::Relaxed),
+            self.cursor_ibeam.load(Ordering::Relaxed) as u8,
             self.stats_line.lock().unwrap()
         )
     }
