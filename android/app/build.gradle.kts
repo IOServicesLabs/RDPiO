@@ -14,8 +14,8 @@ android {
         // Android 11: MediaCodec's low-latency decoding, Surface.setFrameRate.
         minSdk = 30
         targetSdk = 36
-        versionCode = 407
-        versionName = "0.4.7"
+        versionCode = 408
+        versionName = "0.4.8"
         ndk { abiFilters += "arm64-v8a" }
     }
 
