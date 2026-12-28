@@ -15,6 +15,29 @@ pub const CMD_DATA: u8 = 0x03;
 pub const CMD_CLOSE: u8 = 0x04;
 /// Capabilities exchange.
 pub const CMD_CAPABILITIES: u8 = 0x05;
+/// Soft-Sync Request (server → client, MS-RDPEDYC 2.2.5.1).
+pub const CMD_SOFT_SYNC_REQUEST: u8 = 0x08;
+/// Soft-Sync Response (client → server, MS-RDPEDYC 2.2.5.2).
+pub const CMD_SOFT_SYNC_RESPONSE: u8 = 0x09;
+
+/// Soft-Sync tunnel type for reliable UDP (`TUNNELTYPE_UDPFECR`).
+pub const TUNNELTYPE_UDPFECR: u32 = 0x0000_0001;
+/// Soft-Sync tunnel type for lossy UDP (`TUNNELTYPE_UDPFECL`).
+pub const TUNNELTYPE_UDPFECL: u32 = 0x0000_0003;
+
+/// One tunnel entry inside a `DYNVC_SOFT_SYNC_REQUEST` channel list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SoftSyncChannelList {
+    pub tunnel_type: u32,
+    pub dvc_ids: Vec<u32>,
+}
+
+/// Decoded `DYNVC_SOFT_SYNC_REQUEST` (MS-RDPEDYC 2.2.5.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SoftSyncRequest {
+    pub flags: u16,
+    pub tunnels: Vec<SoftSyncChannelList>,
+}
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum DvcError {
@@ -39,6 +62,8 @@ pub enum DvcPdu {
     Data { channel_id: u32, payload: Vec<u8> },
     /// Channel close.
     Close { channel_id: u32 },
+    /// Soft-Sync request asking the client to switch DVCs from TCP onto UDP.
+    SoftSyncRequest(SoftSyncRequest),
     /// A command we don't specifically handle yet.
     Other { cmd: u8 },
 }
@@ -130,6 +155,48 @@ pub fn parse(data: &[u8]) -> Result<DvcPdu, DvcError> {
             let (channel_id, _) = read_channel_id(cb, rest).ok_or(DvcError::Truncated)?;
             Ok(DvcPdu::Close { channel_id })
         }
+        CMD_SOFT_SYNC_REQUEST => {
+            // MS-RDPEDYC 2.2.5.1:
+            // Pad(1) + Length(4 LE) + Flags(2 LE) + NumberOfTunnels(2 LE) + SoftSyncChannelList[]
+            if rest.len() < 9 {
+                return Err(DvcError::Truncated);
+            }
+            let flags = u16::from_le_bytes([rest[5], rest[6]]);
+            let num_tunnels = u16::from_le_bytes([rest[7], rest[8]]) as usize;
+            let mut off = 9;
+            let mut tunnels = Vec::with_capacity(num_tunnels.min(8));
+            for _ in 0..num_tunnels {
+                if off + 6 > rest.len() {
+                    break;
+                }
+                let tunnel_type = u32::from_le_bytes([
+                    rest[off],
+                    rest[off + 1],
+                    rest[off + 2],
+                    rest[off + 3],
+                ]);
+                let num_dvcs = u16::from_le_bytes([rest[off + 4], rest[off + 5]]) as usize;
+                off += 6;
+                let mut dvc_ids = Vec::with_capacity(num_dvcs.min(64));
+                for _ in 0..num_dvcs {
+                    if off + 4 > rest.len() {
+                        break;
+                    }
+                    dvc_ids.push(u32::from_le_bytes([
+                        rest[off],
+                        rest[off + 1],
+                        rest[off + 2],
+                        rest[off + 3],
+                    ]));
+                    off += 4;
+                }
+                tunnels.push(SoftSyncChannelList {
+                    tunnel_type,
+                    dvc_ids,
+                });
+            }
+            Ok(DvcPdu::SoftSyncRequest(SoftSyncRequest { flags, tunnels }))
+        }
         other => Ok(DvcPdu::Other { cmd: other }),
     }
 }
@@ -138,6 +205,20 @@ pub fn parse(data: &[u8]) -> Result<DvcPdu, DvcError> {
 pub fn capabilities_response(version: u16) -> Vec<u8> {
     let mut out = vec![CMD_CAPABILITIES << 4, 0x00]; // header, pad
     out.extend_from_slice(&version.to_le_bytes());
+    out
+}
+
+/// Build a `DYNVC_SOFT_SYNC_RESPONSE` (MS-RDPEDYC 2.2.5.2):
+/// Header(0x90) + Pad(0x00) + NumberOfTunnels(u32 LE) + TunnelsToSwitch(u32 LE * N).
+/// Passing `&[]` (`NumberOfTunnels = 0`) declines the switch and keeps DVCs on TCP.
+pub fn soft_sync_response(tunnels_to_switch: &[u32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(6 + tunnels_to_switch.len() * 4);
+    out.push(CMD_SOFT_SYNC_RESPONSE << 4);
+    out.push(0x00); // Pad
+    out.extend_from_slice(&(tunnels_to_switch.len() as u32).to_le_bytes());
+    for &t in tunnels_to_switch {
+        out.extend_from_slice(&t.to_le_bytes());
+    }
     out
 }
 
@@ -386,5 +467,30 @@ mod tests {
             }),
             Some((7, vec![1, 2, 3]))
         );
+    }
+
+    #[test]
+    fn soft_sync_request_and_response_roundtrip() {
+        let mut req = vec![CMD_SOFT_SYNC_REQUEST << 4, 0x00];
+        req.extend_from_slice(&20u32.to_le_bytes()); // length
+        req.extend_from_slice(&0x0003u16.to_le_bytes()); // TCP_FLUSHED | CHANNEL_LIST_PRESENT
+        req.extend_from_slice(&1u16.to_le_bytes()); // 1 tunnel
+        req.extend_from_slice(&TUNNELTYPE_UDPFECR.to_le_bytes());
+        req.extend_from_slice(&2u16.to_le_bytes());
+        req.extend_from_slice(&8u32.to_le_bytes());
+        req.extend_from_slice(&21u32.to_le_bytes());
+        assert_eq!(
+            parse(&req).unwrap(),
+            DvcPdu::SoftSyncRequest(SoftSyncRequest {
+                flags: 0x0003,
+                tunnels: vec![SoftSyncChannelList {
+                    tunnel_type: TUNNELTYPE_UDPFECR,
+                    dvc_ids: vec![8, 21],
+                }],
+            })
+        );
+        let resp = soft_sync_response(&[TUNNELTYPE_UDPFECR]);
+        assert_eq!(resp, vec![0x90, 0x00, 1, 0, 0, 0, 1, 0, 0, 0]);
+        assert_eq!(soft_sync_response(&[]), vec![0x90, 0x00, 0, 0, 0, 0]);
     }
 }

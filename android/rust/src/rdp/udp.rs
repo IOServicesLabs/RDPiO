@@ -48,7 +48,7 @@ impl UdpTunnel {
         match self._never {}
     }
 
-    pub fn raw_socket(&self) -> std::os::unix::io::RawFd {
+    pub fn raw_socket(&self) -> Option<std::os::unix::io::RawFd> {
         match self._never {}
     }
 

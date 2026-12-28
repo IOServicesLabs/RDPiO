@@ -55,6 +55,9 @@ pub struct GraphicsOutput {
     /// Complete messages received on a per-device camera channel, tagged with
     /// the channel id so the caller can route to the right device.
     pub camera_device: Vec<(u32, Vec<u8>)>,
+    /// Server `DYNVC_SOFT_SYNC_REQUEST` (MS-RDPEDYC 2.2.5.1) asking the client
+    /// to switch live dynamic virtual channels onto the UDP multitransport tunnel.
+    pub soft_sync_request: Option<drdynvc::SoftSyncRequest>,
 }
 
 /// Stateful DRDYNVC multiplexer for one connection. Despite the name it routes
@@ -67,6 +70,9 @@ pub struct GraphicsChannel {
     reassembler: Reassembler,
     pipeline: GfxPipeline,
     gfx_channel_id: Option<u32>,
+    /// Negotiated RDPGFX capability version confirmed by the server
+    /// (`CAPVERSION_10` or higher enables `RDPGFX_QOE_FRAME_ACKNOWLEDGE_PDU`).
+    confirmed_caps_version: Option<u32>,
     /// The Display Control dynamic channel id, once opened (for resize).
     disp_channel_id: Option<u32>,
     /// The microphone (`AUDIO_INPUT`) dynamic channel id, once opened.
@@ -264,6 +270,17 @@ impl GraphicsChannel {
                             "RDPGFX message reassembled"
                         );
                         if let Some(commands) = commands {
+                            for cmd in &commands {
+                                if let GfxCommand::CapsConfirm { version, flags } = cmd {
+                                    self.confirmed_caps_version = Some(*version);
+                                    tracing::info!(
+                                        version = format!("{version:#010x}"),
+                                        flags = format!("{flags:#010x}"),
+                                        qoe_ack = *version >= rdp_pdu::gfx::CAPVERSION_10,
+                                        "RDPGFX server confirmed capabilities"
+                                    );
+                                }
+                            }
                             out.commands = commands;
                         }
                     }
@@ -331,6 +348,7 @@ impl GraphicsChannel {
             DvcPdu::Close { channel_id } => {
                 if Some(channel_id) == self.gfx_channel_id {
                     self.gfx_channel_id = None;
+                    self.confirmed_caps_version = None;
                 }
                 if Some(channel_id) == self.disp_channel_id {
                     self.disp_channel_id = None;
@@ -356,6 +374,14 @@ impl GraphicsChannel {
                         r.on_close(channel_id);
                     }
                 }
+            }
+            DvcPdu::SoftSyncRequest(req) => {
+                tracing::info!(
+                    flags = format!("{:#06x}", req.flags),
+                    tunnels = req.tunnels.len(),
+                    "DVC Soft-Sync request received"
+                );
+                out.soft_sync_request = Some(req);
             }
             DvcPdu::Other { .. } => {}
         }
@@ -459,6 +485,29 @@ impl GraphicsChannel {
                     .frame_acknowledge(queue_depth, frame_id, total_frames_decoded),
             )
         })
+    }
+
+    /// Build a `RDPGFX_QOE_FRAME_ACKNOWLEDGE_PDU` wrapped as DRDYNVC data when
+    /// the server confirmed `CAPVERSION_10` or higher (MS-RDPEGFX 2.2.2.20).
+    pub fn qoe_frame_ack(
+        &self,
+        frame_id: u32,
+        timestamp_ms: u32,
+        time_diff_se_ms: u16,
+        time_diff_edr_ms: u16,
+    ) -> Option<Vec<u8>> {
+        let version = self.confirmed_caps_version?;
+        if version < rdp_pdu::gfx::CAPVERSION_10 {
+            return None;
+        }
+        let id = self.gfx_channel_id?;
+        let pdu = self.pipeline.qoe_frame_acknowledge(
+            frame_id,
+            timestamp_ms,
+            time_diff_se_ms,
+            time_diff_edr_ms,
+        );
+        Some(drdynvc::data(id, &pdu))
     }
 }
 
@@ -683,6 +732,27 @@ mod tests {
         gc.process(&create);
         let ack = gc.frame_ack(1, 1, 0).unwrap();
         assert_eq!(ack[0], 0x30); // DVC DATA wrapping the frame-ack
+        // QoE ack is gated until server confirms CAPVERSION_10+.
+        assert!(gc.qoe_frame_ack(1, 10, 2, 1).is_none());
+
+        // Helper to send a CapsConfirm PDU wrapped in uncompressed ZGFX + DVC DATA.
+        let send_confirm = |gc: &mut GraphicsChannel, version: u32| {
+            let mut pdu = Vec::new();
+            pdu.extend_from_slice(&gfx::CMDID_CAPS_CONFIRM.to_le_bytes());
+            pdu.extend_from_slice(&0u16.to_le_bytes());
+            pdu.extend_from_slice(&20u32.to_le_bytes());
+            pdu.extend_from_slice(&version.to_le_bytes());
+            pdu.extend_from_slice(&4u32.to_le_bytes());
+            pdu.extend_from_slice(&0u32.to_le_bytes());
+            let mut zgfx = vec![0xE0, 0x04];
+            zgfx.extend_from_slice(&pdu);
+            gc.process(&drdynvc::data(3, &zgfx));
+        };
+        send_confirm(&mut gc, gfx::CAPVERSION_81);
+        assert!(gc.qoe_frame_ack(1, 10, 2, 1).is_none());
+        send_confirm(&mut gc, gfx::CAPVERSION_107);
+        let qoe = gc.qoe_frame_ack(1, 10, 2, 1).unwrap();
+        assert_eq!(qoe[0], 0x30);
     }
 
     #[test]

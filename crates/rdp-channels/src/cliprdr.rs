@@ -36,6 +36,17 @@ pub trait ClipboardProvider {
     /// The current local clipboard text, if any (for advertising and for
     /// answering a data request).
     fn get_text(&mut self) -> Option<String>;
+    /// Cheap, lock-free check of which clipboard formats are currently present
+    /// (`has_text`, `has_files`, `has_image`) for building `CB_FORMAT_LIST`
+    /// without eagerly opening the global OS clipboard or copying payloads.
+    /// Defaults to querying `get_text`/`get_files`/`get_image`.
+    fn available_formats(&mut self) -> (bool, bool, bool) {
+        (
+            self.get_text().is_some(),
+            !self.get_files().is_empty(),
+            self.get_image().is_some(),
+        )
+    }
     /// Replace the local clipboard text (a remote copy was pasted to us).
     fn set_text(&mut self, text: &str);
     /// Files currently on the local clipboard, to offer the session. Default:
@@ -438,14 +449,10 @@ impl ClipboardChannel {
             CB_MONITOR_READY => {
                 self.ready = true;
                 // Announce our capabilities, then what's on the local clipboard.
-                let files = !provider.get_files().is_empty();
+                let (has_text, has_files, has_image) = provider.available_formats();
                 vec![
                     capabilities(),
-                    format_list(
-                        provider.get_text().is_some(),
-                        files,
-                        provider.get_image().is_some(),
-                    ),
+                    format_list(has_text, has_files, has_image),
                 ]
             }
             CB_FORMAT_LIST => {

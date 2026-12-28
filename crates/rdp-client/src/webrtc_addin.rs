@@ -504,7 +504,37 @@ unsafe fn get_plugin(get_instance: GetInstanceFn) -> Result<IWTSPlugin> {
     Ok(unsafe { IWTSPlugin::from_raw(obj) })
 }
 
+/// Which Microsoft DVC plugin a [`WebRtcRedirector`] hosts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PluginKind {
+    /// Legacy Teams WebRTC add-in (`MsRdcWebRTCAddIn.dll`).
+    WebRtc,
+    /// Modern Teams SlimCore VDI 2.0 plugin (`MsTeamsPluginAvd.dll`).
+    SlimCore,
+    /// Browser Multimedia Redirection plugin (`MsMmrDVCPlugin.dll`).
+    Mmr,
+}
+
+impl PluginKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::WebRtc => "Teams WebRTC add-in",
+            Self::SlimCore => "Teams SlimCore plugin",
+            Self::Mmr => "Multimedia Redirection (MMR) plugin",
+        }
+    }
+
+    fn thread_name(self) -> &'static str {
+        match self {
+            Self::WebRtc => "webrtc-addin",
+            Self::SlimCore => "teams-slimcore",
+            Self::Mmr => "mmr-plugin",
+        }
+    }
+}
+
 fn run_host(
+    kind: PluginKind,
     dll: PathBuf,
     rx: Receiver<HostMsg>,
     names: Names,
@@ -515,28 +545,30 @@ fn run_host(
     ready: SyncSender<bool>,
 ) {
     unsafe {
-        // Host the add-in on an STA: it creates hook windows (hence the message
-        // pump below) and initializes STA-affine media COM (Media Foundation /
-        // DirectShow-DMO / audio). Under MTA its internal setup QI'd an object
-        // that came back E_NOINTERFACE and its cleanup path null-derefed (crash at
-        // RtcRemoteDesktopPluginImpl.cpp). msrdc hosts DVC plugins on an STA too.
+        // Host the WebRTC add-in and MMR on an STA: they create hook/render
+        // windows (pumped below) and initialize STA-affine media COM (Media
+        // Foundation / DirectShow-DMO / audio). msrdc hosts DVC plugins on STA.
         //
         // SlimCore's plugin is the opposite: it initializes COM and WinRT for an
         // MTA on the thread that hands it Teams' hello, and on an STA that fails
         // (RPC_E_CHANGED_MODE) before it tries to load anything.
-        let apartment = if window.is_some() { COINIT_MULTITHREADED } else { COINIT_APARTMENTTHREADED };
+        let apartment = if kind == PluginKind::SlimCore {
+            COINIT_MULTITHREADED
+        } else {
+            COINIT_APARTMENTTHREADED
+        };
         let _ = CoInitializeEx(None, apartment);
 
         let module = match load_addin(&dll) {
             Ok(m) => m,
             Err(e) => {
-                tracing::warn!(error = %e, "WebRTC add-in: LoadLibrary failed");
+                tracing::warn!(plugin = kind.label(), error = %e, "LoadLibrary failed");
                 let _ = ready.send(false);
                 return;
             }
         };
         let Some(proc) = GetProcAddress(module, s!("VirtualChannelGetInstance")) else {
-            tracing::warn!("WebRTC add-in: VirtualChannelGetInstance export missing");
+            tracing::warn!(plugin = kind.label(), "VirtualChannelGetInstance export missing");
             let _ = FreeLibrary(module);
             let _ = ready.send(false);
             return;
@@ -546,7 +578,7 @@ fn run_host(
         let plugin = match get_plugin(get_instance) {
             Ok(p) => p,
             Err(e) => {
-                tracing::warn!(error = %e, "WebRTC add-in: could not create IWTSPlugin");
+                tracing::warn!(plugin = kind.label(), error = %e, "could not create IWTSPlugin");
                 let _ = FreeLibrary(module);
                 let _ = ready.send(false);
                 return;
@@ -564,15 +596,16 @@ fn run_host(
         .into();
 
         if let Err(e) = plugin.Initialize(&manager) {
-            tracing::warn!(error = %e, "WebRTC add-in: Initialize failed");
+            tracing::warn!(plugin = kind.label(), error = %e, "Initialize failed");
             let _ = FreeLibrary(module);
             let _ = ready.send(false);
             return;
         }
         let _ = plugin.Connected();
         tracing::info!(
+            plugin = kind.label(),
             listeners = listeners.borrow().len(),
-            "Teams WebRTC add-in initialized and connected"
+            "DVC plugin initialized and connected"
         );
         let _ = ready.send(true);
 
@@ -596,7 +629,7 @@ fn run_host(
                         channel_id,
                         outbound: outbound.clone(),
                         capture: capture.clone(),
-                        log_messages: window.is_some(),
+                        log_messages: kind == PluginKind::SlimCore,
                     }
                     .into();
                     let mut accept = BOOL(0);
@@ -604,12 +637,12 @@ fn run_host(
                     let empty = BSTR::default();
                     match lcb.OnNewChannelConnection(&vc, &empty, &mut accept, &mut cb) {
                         Ok(()) => {
-                            tracing::info!(channel_id, %name, accept = accept.as_bool(), "WebRTC add-in bound new channel");
+                            tracing::info!(plugin = kind.label(), channel_id, %name, accept = accept.as_bool(), "DVC plugin bound new channel");
                             if let Some(cb) = cb {
                                 channels.insert(channel_id, cb);
                             }
                         }
-                        Err(e) => tracing::warn!(channel_id, error = %e, "OnNewChannelConnection failed"),
+                        Err(e) => tracing::warn!(plugin = kind.label(), channel_id, error = %e, "OnNewChannelConnection failed"),
                     }
                 }
                 HostMsg::Data { channel_id, data } => {
@@ -669,6 +702,7 @@ fn run_host(
 /// Handle to the hosted Teams WebRTC add-in. Implements [`DvcRedirector`] so the
 /// graphics DVC mux can offer it channels it would otherwise decline.
 pub struct WebRtcRedirector {
+    kind: PluginKind,
     tx: Sender<HostMsg>,
     names: Names,
     outbound: Outbound,
@@ -681,7 +715,7 @@ pub struct WebRtcRedirector {
     /// window, in practice).
     geometry_channels: HashSet<u32>,
     /// The session's window, if this plugin draws in it itself.
-    window: Option<Arc<SessionWindow>>,
+    _window: Option<Arc<SessionWindow>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -699,7 +733,7 @@ impl WebRtcRedirector {
             return None;
         };
         tracing::info!(path = %dll.display(), "hosting Teams WebRTC add-in");
-        Self::host(dll, Capture::from_env(), Some(MappedVideo::new(overlay)), None)
+        Self::host(PluginKind::WebRtc, dll, Capture::from_env(), Some(MappedVideo::new(overlay)), None)
     }
 
     /// Host Microsoft's newer Teams plugin, the one that runs calls on SlimCore
@@ -712,10 +746,24 @@ impl WebRtcRedirector {
             return None;
         };
         tracing::info!(path = %dll.display(), "hosting Teams SlimCore plugin");
-        Self::host(dll, None, None, Some(Arc::default()))
+        Self::host(PluginKind::SlimCore, dll, None, None, Some(Arc::default()))
+    }
+
+    /// Host Microsoft's Multimedia Redirection (MMR) DVC plugin
+    /// (`MsMmrDVCPlugin.dll`), offloading Edge/Chrome HTML5 video playback and
+    /// browser WebRTC calls on Windows 365 / AVD to decode and render locally at
+    /// full frame rate instead of encoding video through RDPGFX.
+    pub fn mmr(overlay: OverlayOut) -> Option<Self> {
+        let Some(dll) = resolve_dll(MMR_PLUGIN, Some("RDPIO_MMR_DLL")) else {
+            tracing::info!("no {MMR_PLUGIN} found: install the Windows App for browser Multimedia Redirection");
+            return None;
+        };
+        tracing::info!(path = %dll.display(), "hosting Multimedia Redirection (MMR) plugin");
+        Self::host(PluginKind::Mmr, dll, None, Some(MappedVideo::new(overlay)), Some(Arc::default()))
     }
 
     fn host(
+        kind: PluginKind,
         dll: PathBuf,
         capture: Option<Capture>,
         video: Option<Arc<MappedVideo>>,
@@ -729,23 +777,24 @@ impl WebRtcRedirector {
 
         let (n, o, cap, v, w) = (names.clone(), outbound.clone(), capture.clone(), video.clone(), window.clone());
         let thread = std::thread::Builder::new()
-            .name("webrtc-addin".into())
-            .spawn(move || run_host(dll, rx, n, o, cap, v, w, ready_tx))
+            .name(kind.thread_name().into())
+            .spawn(move || run_host(kind, dll, rx, n, o, cap, v, w, ready_tx))
             .ok()?;
 
         match ready_rx.recv_timeout(Duration::from_secs(10)) {
             Ok(true) => Some(Self {
+                kind,
                 tx,
                 names,
                 outbound,
                 capture,
                 video,
                 geometry_channels: HashSet::new(),
-                window,
+                _window: window,
                 thread: Some(thread),
             }),
             other => {
-                tracing::warn!(?other, "Teams WebRTC add-in did not initialize; staying on decline");
+                tracing::warn!(plugin = kind.label(), ?other, "DVC plugin did not initialize; staying on decline");
                 None
             }
         }
@@ -764,16 +813,14 @@ impl DvcRedirector for WebRtcRedirector {
 
     fn on_create(&mut self, channel_id: u32, name: &str) -> bool {
         if self.video.is_some() && name.starts_with(names::GEOMETRY_PREFIX) {
-            tracing::info!(channel_id, %name, "tracking desktop geometry for Teams video (MS-RDPEGT)");
+            tracing::info!(plugin = self.kind.label(), channel_id, %name, "tracking desktop geometry for redirected video (MS-RDPEGT)");
             self.geometry_channels.insert(channel_id);
             return true;
         }
         if !self.claims(name) {
             return false;
         }
-        if self.window.is_some() {
-            tracing::info!(channel_id, %name, "Teams opened SlimCore's channel");
-        }
+        tracing::info!(plugin = self.kind.label(), channel_id, %name, "server opened redirected DVC channel");
         self.tx
             .send(HostMsg::NewChannel {
                 channel_id,
@@ -795,7 +842,7 @@ impl DvcRedirector for WebRtcRedirector {
         if let Some(cap) = &self.capture {
             cap.record(CAP_DIR_INBOUND, channel_id, message);
         }
-        if self.window.is_some() {
+        if self.kind == PluginKind::SlimCore {
             teams_slimcore::log_message(false, message);
         }
         let _ = self.tx.send(HostMsg::Data {
@@ -850,7 +897,7 @@ fn resolve_addin_dll() -> Option<PathBuf> {
 /// packaged apps may), so LoadLibrary there says access denied. One folder per
 /// package version, so an updated Windows App brings its update along. Anything
 /// else, or a failed copy, stays where it was (and says why it won't load).
-fn runnable_copy(dll: &Path) -> PathBuf {
+pub(crate) fn runnable_copy(dll: &Path) -> PathBuf {
     let package = dll.ancestors().find(|a| {
         a.parent().and_then(Path::file_name).is_some_and(|n| n.eq_ignore_ascii_case("WindowsApps"))
     });
@@ -894,9 +941,12 @@ fn same_app(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
 
 /// The SlimCore Teams plugin, in the same places as the add-in.
 const SLIMCORE_PLUGIN: &str = "MsTeamsPluginAvd.dll";
+/// Microsoft's Multimedia Redirection (MMR) plugin for Edge/Chrome HTML5 video
+/// and web-call offloading in Windows 365 / AVD.
+const MMR_PLUGIN: &str = "MsMmrDVCPlugin.dll";
 
 /// Find a plugin DLL that ships with the Windows App (see [`resolve_addin_dll`]).
-fn resolve_dll(name: &str, override_var: Option<&str>) -> Option<PathBuf> {
+pub(crate) fn resolve_dll(name: &str, override_var: Option<&str>) -> Option<PathBuf> {
     // Explicit override: point rdpio straight at the DLL. Needed when the add-in lives
     // in a WindowsApps package whose ROOT a normal process can't enumerate (ACL-locked
     // to TrustedInstaller) even though the specific file path is readable — the common
@@ -1054,8 +1104,13 @@ mod tests {
     fn plugins_load_here() {
         let _ = tracing_subscriber::fmt().with_test_writer().try_init();
         println!("add-in at {:?}", resolve_addin_dll());
-        println!("plugin at {:?}", resolve_dll(SLIMCORE_PLUGIN, None));
-        for (what, host) in [("WebRTC add-in", WebRtcRedirector::new(Box::new(|_| {}))), ("SlimCore plugin", WebRtcRedirector::slimcore())] {
+        println!("slimcore at {:?}", resolve_dll(SLIMCORE_PLUGIN, None));
+        println!("mmr at {:?}", resolve_dll(MMR_PLUGIN, Some("RDPIO_MMR_DLL")));
+        for (what, host) in [
+            ("WebRTC add-in", WebRtcRedirector::new(Box::new(|_| {}))),
+            ("SlimCore plugin", WebRtcRedirector::slimcore()),
+            ("MMR plugin", WebRtcRedirector::mmr(Box::new(|_| {}))),
+        ] {
             match host {
                 Some(host) => println!("{what} listens on {:?}", host.names.lock().unwrap()),
                 None => println!("{what} didn't come up"),

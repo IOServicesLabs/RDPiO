@@ -56,7 +56,8 @@ impl SurfaceTable {
             GfxCommand::DeleteSurface { surface_id } => {
                 self.surfaces.remove(surface_id);
             }
-            GfxCommand::MapSurfaceToOutput { surface_id, x, y } => {
+            GfxCommand::MapSurfaceToOutput { surface_id, x, y }
+            | GfxCommand::MapSurfaceToScaledOutput { surface_id, x, y, .. } => {
                 if let Some(s) = self.surfaces.get_mut(surface_id) {
                     s.output = Some((*x, *y));
                 }

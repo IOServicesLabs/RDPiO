@@ -70,9 +70,11 @@ fn gather_candidates(shortpath: &ShortpathConfig) -> io::Result<Vec<Candidate>> 
     let base = socket.local_addr()?;
     tracing::info!(%base, %server, realm = %turn.realm, "gathering ICE candidates via TURN Allocate");
 
+    let t0 = Instant::now();
     let mut client =
         crate::stun::TurnClient::new(socket, server, &turn.username, &turn.realm, &turn.password);
     let alloc = client.allocate()?;
+    let rtt_ms = t0.elapsed().as_millis() as u64;
 
     let mut cands = Vec::new();
     if let Some(srflx) = alloc.mapped {
@@ -83,7 +85,20 @@ fn gather_candidates(shortpath: &ShortpathConfig) -> io::Result<Vec<Candidate>> 
         srflx = ?alloc.mapped,
         relay = %alloc.relayed,
         lifetime = alloc.lifetime,
+        rtt_ms,
         "TURN allocation succeeded — UDP path to relay confirmed"
+    );
+    crate::shortpath_capture::record(
+        "ice_gather",
+        serde_json::json!({
+            "ok": true,
+            "base": base.to_string(),
+            "turn_server": server.to_string(),
+            "srflx": alloc.mapped.map(|a| a.to_string()),
+            "relay": alloc.relayed.to_string(),
+            "lifetime": alloc.lifetime,
+            "rtt_ms": rtt_ms,
+        }),
     );
     Ok(cands)
 }
@@ -215,6 +230,10 @@ fn broker_rendezvous(
         let mut fields = Vec::new();
         crate::arm_broker::collect_json_fields("", &v, &mut fields);
         tracing::info!(fields = %fields.join("  "), "Shortpath rendezvous broker response fields");
+        crate::shortpath_capture::record(
+            "rendezvous_broker",
+            crate::shortpath_capture::sanitize_json(&v),
+        );
     }
 
     crate::arm_broker::parse_connection_response(&text)
@@ -244,13 +263,17 @@ pub fn probe(
                 tracing::info!(kind = c.kind, addr = %c.addr, base = %c.base, "ICE candidate");
             }
         }
-        Err(e) => tracing::warn!(error = %e, "ICE gathering failed (UDP to relay may be blocked)"),
+        Err(e) => {
+            tracing::warn!(error = %e, "ICE gathering failed (UDP to relay may be blocked)");
+            crate::shortpath_capture::record("ice_gather", serde_json::json!({ "ok": false, "error": e.to_string() }));
+        }
     }
 
     let broker = match broker_rendezvous(rendezvous_url, access_token) {
         Ok(b) => b,
         Err(e) => {
             tracing::warn!(error = %e, "Shortpath rendezvous broker failed");
+            crate::shortpath_capture::record("rendezvous_broker_error", serde_json::json!({ "error": e.to_string() }));
             return;
         }
     };
@@ -261,15 +284,33 @@ pub fn probe(
                 "Shortpath rendezvous broker response had no signaling WS location \
                  (see 'rendezvous broker response fields' for the actual field name)"
             );
+            crate::shortpath_capture::record("rendezvous_ws_open", serde_json::json!({ "ok": false, "error": "no signaling WS URL in broker response" }));
             return;
         }
     };
     tracing::info!(%ws_url, "Shortpath rendezvous signaling WS location resolved");
 
     let mut ch = match RendezvousChannel::connect(&ws_url, access_token, accept_invalid_cert) {
-        Ok(c) => c,
+        Ok(c) => {
+            crate::shortpath_capture::record(
+                "rendezvous_ws_open",
+                serde_json::json!({
+                    "ok": true,
+                    "url": crate::shortpath_capture::sanitize_url(&ws_url),
+                }),
+            );
+            c
+        }
         Err(e) => {
             tracing::warn!(error = %e, "Shortpath rendezvous signaling connect failed");
+            crate::shortpath_capture::record(
+                "rendezvous_ws_open",
+                serde_json::json!({
+                    "ok": false,
+                    "url": crate::shortpath_capture::sanitize_url(&ws_url),
+                    "error": e.to_string(),
+                }),
+            );
             return;
         }
     };
@@ -278,43 +319,60 @@ pub fn probe(
 
     let start = Instant::now();
     let mut frames = 0usize;
+    let mut silent_logged = false;
     while start.elapsed() < budget {
         match ch.recv() {
             Ok(msg) => {
                 frames += 1;
                 log_frame(frames, &msg);
+                crate::shortpath_capture::record(
+                    "rendezvous_frame",
+                    crate::shortpath_capture::describe_frame(frames, "in", &msg),
+                );
             }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if frames == 0 && !silent_logged && start.elapsed() >= Duration::from_secs(8) {
+                    silent_logged = true;
+                    tracing::info!("Shortpath rendezvous: peer silent for 8s (client likely initiates nested TLS or offer)");
+                    crate::shortpath_capture::record(
+                        "rendezvous_silent",
+                        serde_json::json!({
+                            "elapsed_ms": start.elapsed().as_millis() as u64,
+                            "note": "peer sent nothing first; client likely initiates nested TLS or offer",
+                        }),
+                    );
+                }
+                continue;
+            }
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
                 tracing::info!("Shortpath rendezvous closed by peer");
+                crate::shortpath_capture::record("rendezvous_close", serde_json::json!({ "frames": frames, "reason": "eof" }));
                 break;
             }
             Err(e) => {
                 tracing::warn!(error = %e, "Shortpath rendezvous recv error");
+                crate::shortpath_capture::record("rendezvous_close", serde_json::json!({ "frames": frames, "error": e.to_string() }));
                 break;
             }
         }
     }
     tracing::info!(frames, elapsed_ms = start.elapsed().as_millis() as u64, "Shortpath rendezvous probe finished");
+    crate::shortpath_capture::record(
+        "rendezvous_done",
+        serde_json::json!({ "frames": frames, "elapsed_ms": start.elapsed().as_millis() as u64 }),
+    );
 }
 
-/// Log one rendezvous frame secret-safely: total length plus a short hex + ASCII
-/// preview of the head. Enough to reveal the framing/schema (JSON vs binary TLV,
-/// key names) without dumping full candidate lists or ICE ufrag/pwd material.
+/// Log one rendezvous frame secret-safely: classify TLS record vs JSON vs binary
+/// and print enough of the head to reveal the framing/schema.
 fn log_frame(idx: usize, msg: &[u8]) {
-    const PREVIEW: usize = 64;
-    let head = &msg[..msg.len().min(PREVIEW)];
-    let hex: String = head.iter().map(|b| format!("{b:02x}")).collect();
-    let ascii: String = head
-        .iter()
-        .map(|&b| if (0x20..0x7f).contains(&b) { b as char } else { '.' })
-        .collect();
+    let described = crate::shortpath_capture::describe_frame(idx, "in", msg);
+    let kind = described["kind"].as_str().unwrap_or("binary");
     tracing::info!(
         idx,
         len = msg.len(),
-        truncated = msg.len() > PREVIEW,
-        head_hex = %hex,
-        head_ascii = %ascii,
+        kind,
+        summary = %described,
         "Shortpath rendezvous frame"
     );
 }

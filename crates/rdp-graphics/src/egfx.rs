@@ -8,39 +8,44 @@ use crate::zgfx::Zgfx;
 use rdp_pdu::gfx::{self, GfxCommand};
 
 /// RDPGFX caps flag: the client supports AVC420 (set in a CAPVERSION_81 capset).
-pub const CAPS_FLAG_AVC420_ENABLED: u32 = 0x10;
+pub const CAPS_FLAG_AVC420_ENABLED: u32 = gfx::CAPS_FLAG_AVC420_ENABLED;
 /// RDPGFX caps flag: AVC (H.264) is disabled — the server must use the
 /// progressive / ClearCodec / planar codecs instead (set in CAPVERSION_10+).
-pub const CAPS_FLAG_AVC_DISABLED: u32 = 0x20;
+pub const CAPS_FLAG_AVC_DISABLED: u32 = gfx::CAPS_FLAG_AVC_DISABLED;
+/// RDPGFX caps flag: prefer single-stream AVC thin-client profile on v10.3+.
+pub const CAPS_FLAG_AVC_THINCLIENT: u32 = gfx::CAPS_FLAG_AVC_THINCLIENT;
+/// RDPGFX caps flag: disable server-side scaled surface mapping on v10.7.
+pub const CAPS_FLAG_SCALEDMAP_DISABLE: u32 = gfx::CAPS_FLAG_SCALEDMAP_DISABLE;
 
-/// Full caps (the default): advertise AVC444 + AVC420 region updates
-/// (CAPVERSION_10) down through the legacy versions. Restricting to ≤ v10 keeps
-/// the server on H.264 rather than the progressive codecs. Used when a local
-/// GPU H.264 decoder is available, where AVC is the fastest path.
+/// Full caps (`--force-avc444`): advertise modern RDP 10.7 / 10.6 / 10.4 / 10.0
+/// (unlocking QoE frame acks and modern Windows 11 / W365 60 fps pacing) with
+/// AVC444 enabled, falling back cleanly to 8.1 and 8.0 for legacy servers.
 pub const CAPS_FULL: &[(u32, u32)] = &[
+    (gfx::CAPVERSION_107, CAPS_FLAG_SCALEDMAP_DISABLE),
+    (gfx::CAPVERSION_106, 0),
+    (gfx::CAPVERSION_104, 0),
     (gfx::CAPVERSION_10, 0),
     (gfx::CAPVERSION_81, 0),
     (gfx::CAPVERSION_8, 0),
 ];
 
-/// AVC420-only: advertise CAPVERSION_81 with AVC420_ENABLED but *not* the
-/// CAPVERSION_10 that would invite AVC444. For a GPU-less client this keeps a
-/// single H.264 stream while avoiding AVC444's two software decodes plus the
-/// per-pixel chroma combine — the most expensive CPU path.
-///
-/// Also the `--gaming` default even on a GPU client: AVC444 makes a CPU-only
-/// *host* software-encode two H.264 streams per frame (main + aux chroma), and
-/// the GPU decode path discards the aux stream anyway — so AVC420-only ≈ halves
-/// the host's per-frame encode cost for no visible loss (luma stays full-res).
+/// AVC420-only (the default): advertise modern RDP 10.7 / 10.6 / 10.4 / 10.3
+/// with `AVC_THINCLIENT` (keeping single-stream AVC420 while unlocking RDP 10.7
+/// QoE frame-ack pacing on Windows 11 / W365 hosts), plus `CAPVERSION_81` with
+/// `AVC420_ENABLED` and `CAPVERSION_8` fallback.
 pub const CAPS_AVC420_ONLY: &[(u32, u32)] = &[
+    (gfx::CAPVERSION_107, CAPS_FLAG_AVC_THINCLIENT | CAPS_FLAG_SCALEDMAP_DISABLE),
+    (gfx::CAPVERSION_106, CAPS_FLAG_AVC_THINCLIENT),
+    (gfx::CAPVERSION_104, CAPS_FLAG_AVC_THINCLIENT),
+    (gfx::CAPVERSION_103, CAPS_FLAG_AVC_THINCLIENT),
     (gfx::CAPVERSION_81, CAPS_FLAG_AVC420_ENABLED),
     (gfx::CAPVERSION_8, 0),
 ];
 
-/// No AVC: advertise CAPVERSION_10 with AVC disabled, so the server sends
-/// ClearCodec / planar / progressive — which this client decodes efficiently on
-/// the CPU and which beats software H.264 at desktop resolution.
+/// No AVC (`--no-avc`): advertise RDP 10.7 / 10.0 with AVC disabled, so the
+/// server sends ClearCodec / planar / progressive with modern QoE pacing.
 pub const CAPS_NO_AVC: &[(u32, u32)] = &[
+    (gfx::CAPVERSION_107, CAPS_FLAG_AVC_DISABLED | CAPS_FLAG_SCALEDMAP_DISABLE),
     (gfx::CAPVERSION_10, CAPS_FLAG_AVC_DISABLED),
     (gfx::CAPVERSION_8, 0),
 ];
@@ -102,6 +107,18 @@ impl GfxPipeline {
         total_frames_decoded: u32,
     ) -> Vec<u8> {
         gfx::frame_acknowledge(queue_depth, frame_id, total_frames_decoded)
+    }
+
+    /// A client `RDPGFX_QOE_FRAME_ACKNOWLEDGE_PDU` (v10.0+) reporting per-frame
+    /// timing to the server for high-FPS QoE pacing.
+    pub fn qoe_frame_acknowledge(
+        &self,
+        frame_id: u32,
+        timestamp_ms: u32,
+        time_diff_se_ms: u16,
+        time_diff_edr_ms: u16,
+    ) -> Vec<u8> {
+        gfx::qoe_frame_acknowledge(frame_id, timestamp_ms, time_diff_se_ms, time_diff_edr_ms)
     }
 }
 

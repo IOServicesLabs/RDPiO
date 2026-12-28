@@ -142,6 +142,14 @@ pub struct Established {
     /// there. Both paths are fully interactive.
     pub input_tcp: Option<TcpStream>,
     pub protocol: SecurityProtocol,
+    /// Managed-network W365/AVD Shortpath target (`(redirected_server_name, udp_port)`),
+    /// populated when `--shortpath` is enabled and the ARM broker returns a
+    /// direct UDP port (e.g. 3390 over VPN/ExpressRoute/LAN).
+    pub shortpath_udp: Option<(String, u16)>,
+    /// Public-network W365 Shortpath ICE/Smiles transport (`rdpnanoTransport.dll`)
+    /// paired with the target Cloud PC hostname for inner TLS SNI.
+    #[cfg(windows)]
+    pub shortpath_nano: Option<(String, std::sync::Arc<crate::nano_ffi::NanoIceSession>)>,
 }
 
 /// Connect to `config`, pick the security path the server negotiated, and
@@ -223,6 +231,10 @@ fn try_establish_reverse_connect(
     config: &ClientConfig,
     reconnect: Option<&rdp_pdu::logon::ReconnectCookie>,
 ) -> Result<Established, Box<dyn std::error::Error>> {
+    #[cfg(windows)]
+    let mut shortpath_nano: Option<(String, std::sync::Arc<crate::nano_ffi::NanoIceSession>)> =
+        None;
+
     // Stage 1: ARM brokering. Yields the actual WebSocket URL + RDSTLS material.
     let broker = if rc.load_balance_info.is_empty() {
         tracing::warn!(
@@ -254,31 +266,88 @@ fn try_establish_reverse_connect(
             "ARM /connections brokered"
         );
 
-        // W365 Shortpath milestone 1: if the gateway offered a rendezvous
-        // location, connect it on a side thread and log the nano-transport
-        // signaling frames (secret-safe) to learn their wire format. Purely
-        // additive — gated on `--shortpath`, never touches the RDP transport.
         if config.shortpath {
-            match b.shortpath.client_rendezvous_location.clone() {
-                Some(loc) => {
-                    let accept_invalid = config.allow_invalid_certificate;
-                    let token = rc.access_token.clone();
-                    let shortpath = b.shortpath.clone();
-                    std::thread::Builder::new()
-                        .name("shortpath-rendezvous".into())
-                        .spawn(move || {
-                            crate::rendezvous::probe(
-                                &loc,
-                                &token,
-                                &shortpath,
-                                accept_invalid,
-                                std::time::Duration::from_secs(30),
+            #[cfg(windows)]
+            {
+                let nano = crate::nano_ffi::resolve_dll_path();
+                tracing::info!(
+                    nano_dll = ?nano,
+                    udp_port = ?b.shortpath.udp_port,
+                    turn_servers = b.shortpath.turn_servers.len(),
+                    smiles_version = b.shortpath.smiles_version,
+                    rendezvous_mode = b.shortpath.rendezvous_mode,
+                    has_rendezvous = b.shortpath.client_rendezvous_location.is_some(),
+                    "W365 Shortpath capabilities discovered"
+                );
+                crate::shortpath_capture::record(
+                    "shortpath_caps",
+                    serde_json::json!({
+                        "nano_dll": nano.as_ref().map(|p| p.display().to_string()),
+                        "udp_port": b.shortpath.udp_port,
+                        "stun_enabled": b.shortpath.stun_enabled,
+                        "turn_enabled": b.shortpath.turn_enabled,
+                        "smiles_version": b.shortpath.smiles_version,
+                        "rendezvous_mode": b.shortpath.rendezvous_mode,
+                        "stun_servers": b.shortpath.stun_servers,
+                        "turn_servers": b.shortpath.turn_servers.iter().map(|t| serde_json::json!({
+                            "host": t.host,
+                            "port": t.port,
+                            "realm": t.realm,
+                            "secure": t.secure,
+                        })).collect::<Vec<_>>(),
+                        "has_rendezvous": b.shortpath.client_rendezvous_location.is_some(),
+                    }),
+                );
+                if nano.is_some() && b.shortpath.client_rendezvous_location.is_some() {
+                    match crate::nano_ffi::NanoIceSession::start(&b.shortpath, &rc.access_token) {
+                        Ok(ice) => {
+                            let target_host = b
+                                .redirected_server_name
+                                .clone()
+                                .unwrap_or_else(|| rc.gateway_fqdn.clone());
+                            tracing::info!(
+                                %target_host,
+                                "started W365 Shortpath NanoICE transport (rdpnanoTransport.dll)"
                             );
-                        })
-                        .ok();
-                    tracing::info!("spawned Shortpath rendezvous probe (30s)");
+                            shortpath_nano = Some((target_host, ice));
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                error = %e,
+                                "Shortpath NanoICE start failed; falling back to passive rendezvous probe"
+                            );
+                        }
+                    }
                 }
-                None => tracing::info!("Shortpath: gateway returned no clientRendezvousLocation"),
+            }
+            // Only spawn the passive rendezvous probe when NanoICE didn't take
+            // ownership of the single-use `clientRendezvousLocation` endpoint.
+            #[cfg(windows)]
+            let run_passive_probe = shortpath_nano.is_none();
+            #[cfg(not(windows))]
+            let run_passive_probe = true;
+            if run_passive_probe {
+                match b.shortpath.client_rendezvous_location.clone() {
+                    Some(loc) => {
+                        let accept_invalid = config.allow_invalid_certificate;
+                        let token = rc.access_token.clone();
+                        let shortpath = b.shortpath.clone();
+                        std::thread::Builder::new()
+                            .name("shortpath-rendezvous".into())
+                            .spawn(move || {
+                                crate::rendezvous::probe(
+                                    &loc,
+                                    &token,
+                                    &shortpath,
+                                    accept_invalid,
+                                    std::time::Duration::from_secs(30),
+                                );
+                            })
+                            .ok();
+                        tracing::info!("spawned Shortpath rendezvous probe (30s)");
+                    }
+                    None => tracing::info!("Shortpath: gateway returned no clientRendezvousLocation"),
+                }
             }
         }
         Some(b)
@@ -364,6 +433,11 @@ fn try_establish_reverse_connect(
             "RDSTLS v3 credential (AES+RSA encrypted password, domain=AzureAD)"
         );
 
+        let shortpath_udp = config.shortpath.then(|| {
+            let port = broker.shortpath.udp_port?;
+            let host = broker.redirected_server_name.clone()?;
+            (!host.is_empty()).then_some((host, port))
+        }).flatten();
         crate::rdstls_auth::authenticate(&mut tls, &guid, rdstls_user, rdstls_domain, &password)?;
 
         let mut transport = Transport::WebSocketTls(Box::new(tls));
@@ -375,10 +449,19 @@ fn try_establish_reverse_connect(
             control: None,
             input_tcp: None,
             protocol,
+            shortpath_udp,
+            #[cfg(windows)]
+            shortpath_nano,
         });
     }
 
     // SSL (or Standard) path: activate directly over the WebSocket.
+    let shortpath_udp = config.shortpath.then(|| {
+        let b = broker.as_ref()?;
+        let port = b.shortpath.udp_port?;
+        let host = b.redirected_server_name.clone()?;
+        (!host.is_empty()).then_some((host, port))
+    }).flatten();
     let mut transport = Transport::WebSocket(ws_boxed);
     let session = session::activate(&mut transport, config, protocol, reconnect)?;
     tracing::info!("activated over Reverse Connect");
@@ -388,6 +471,9 @@ fn try_establish_reverse_connect(
         control: None,
         input_tcp: None,
         protocol,
+        shortpath_udp,
+        #[cfg(windows)]
+        shortpath_nano,
     })
 }
 
@@ -484,6 +570,9 @@ fn legacy(
         control,
         input_tcp,
         protocol,
+        shortpath_udp: None,
+        #[cfg(windows)]
+        shortpath_nano: None,
     })
 }
 
@@ -533,5 +622,8 @@ fn secure(
         control,
         input_tcp: None,
         protocol,
+        shortpath_udp: None,
+        #[cfg(windows)]
+        shortpath_nano: None,
     })
 }

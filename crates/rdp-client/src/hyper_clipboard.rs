@@ -26,7 +26,10 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::clipboard::{get_clipboard_bytes, global_block, hdrop_bytes, set_clipboard_formats, CF_DIB, CF_HDROP, CF_UNICODETEXT};
+use crate::clipboard::{
+    get_clipboard_bytes, global_block, hdrop_bytes, is_rdpio_clipboard_owner,
+    set_clipboard_formats_owned, ClipboardWrite, CF_DIB, CF_HDROP, CF_UNICODETEXT,
+};
 use crate::hyper_link::ReliableLink;
 
 /// Text and images larger than this aren't synced.
@@ -290,21 +293,32 @@ fn apply_now(incoming: &mut Option<Incoming>, m: Message) {
 /// the write left so its change notification isn't sent back.
 fn write_clipboard(formats: &[(u32, Vec<u8>)]) {
     let mut ours = OUR_SEQ.lock().unwrap();
+    let owner_raw = HWND_RAW.load(Ordering::SeqCst);
+    let owner = (owner_raw != 0).then(|| HWND(owner_raw as *mut _));
     let before = unsafe { GetClipboardSequenceNumber() };
-    unsafe { set_clipboard_formats(formats) };
-    // The number is only final once the clipboard is closed: closing adds the
-    // formats Windows synthesizes (CF_TEXT, CF_LOCALE…), each one a step. So
-    // it's read now — and not claimed if our write didn't happen (another
-    // app kept the clipboard open) or what's there isn't what we wrote
-    // (another app wrote in that instant): that change is a local copy.
-    let seq = unsafe { GetClipboardSequenceNumber() };
-    let wrote = seq != before
-        && formats.first().is_some_and(|(format, bytes)| unsafe {
-            IsClipboardFormatAvailable(*format).is_ok()
-                && get_clipboard_bytes(*format).map_or(true, |now| now.starts_with(bytes))
-        });
-    if wrote {
-        *ours = seq;
+    match unsafe { set_clipboard_formats_owned(owner, formats) } {
+        ClipboardWrite::Unchanged => {
+            // Local clipboard already held identical contents — record its
+            // sequence number so we never ping-pong it back to the peer.
+            *ours = unsafe { GetClipboardSequenceNumber() };
+        }
+        ClipboardWrite::Written => {
+            // The number is only final once the clipboard is closed: closing
+            // adds the formats Windows synthesizes (CF_TEXT, CF_LOCALE…), each
+            // one a step. Claim it only if what's there is still what we wrote.
+            let seq = unsafe { GetClipboardSequenceNumber() };
+            let wrote = seq != before
+                && formats.first().is_some_and(|(format, bytes)| unsafe {
+                    IsClipboardFormatAvailable(*format).is_ok()
+                        && get_clipboard_bytes(*format).map_or(true, |now| now.starts_with(bytes))
+                });
+            if wrote {
+                *ours = seq;
+            }
+        }
+        ClipboardWrite::Failed => {
+            // Clipboard was held by another app; do not claim its sequence number.
+        }
     }
 }
 
@@ -326,7 +340,10 @@ struct SessionUser {
 impl SessionUser {
     fn current() -> Option<Self> {
         if !running_as_system() {
-            return Some(Self { token: None, root: std::env::temp_dir().join("rdpio-hyper-paste") });
+            return Some(Self {
+                token: None,
+                root: std::env::temp_dir().join(format!("rdpio-hyper-paste-{}", std::process::id())),
+            });
         }
         use windows::Win32::System::RemoteDesktop::{ProcessIdToSessionId, WTSQueryUserToken};
         use windows::Win32::System::Threading::GetCurrentProcessId;
@@ -1369,7 +1386,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let link = LINK.lock().unwrap().clone();
             if let Some(link) = link {
                 if IsClipboardFormatAvailable(CF_HDROP).is_ok() {
-                    send_files(link, seq);
+                    if !is_rdpio_clipboard_owner() {
+                        send_files(link, seq);
+                    }
                 } else if let Some(m) = read_clipboard() {
                     // Unless a paste from the peer landed meanwhile — then
                     // what we read is that, not the copy judged above.
@@ -1839,7 +1858,7 @@ mod tests {
             write_clipboard(&[text("from the peer")]);
             assert_eq!(local_change(), None);
             // Any other writer is a local copy, to send.
-            unsafe { set_clipboard_formats(&[text("copied here")]) };
+            unsafe { set_clipboard_formats_owned(None, &[text("copied here")]) };
             let local = local_change().expect("a local copy");
             assert_eq!(local_change(), Some(local), "judging it doesn't use it up");
             // While another app holds the clipboard our write can't happen;

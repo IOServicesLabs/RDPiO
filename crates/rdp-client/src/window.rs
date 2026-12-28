@@ -31,7 +31,7 @@ use windows::Win32::UI::Input::Touch::{
     TOUCHEVENTF_DOWN, TOUCHEVENTF_MOVE, TOUCHEVENTF_PEN, TOUCHEVENTF_UP,
 };
 use windows::Win32::System::DataExchange::{
-    AddClipboardFormatListener, CloseClipboard, OpenClipboard,
+    AddClipboardFormatListener, CloseClipboard, OpenClipboard, RemoveClipboardFormatListener,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
@@ -346,6 +346,140 @@ static SCALE_CYCLE: AtomicU32 = AtomicU32::new(0);
 pub fn take_scale_cycle() -> u32 {
     SCALE_CYCLE.swap(0, Ordering::Relaxed)
 }
+
+/// Pending Ctrl+Alt+Shift+S presses (live Windows DPI display scale cycle on
+/// RDP / W365: 100% → 125% → 150% → 175% → 200% → 100%).
+static DISPLAY_SCALE_CYCLE: AtomicU32 = AtomicU32::new(0);
+
+/// Number of Ctrl+Alt+Shift+S presses since the last call (clears the counter).
+pub fn take_display_scale_cycle() -> u32 {
+    DISPLAY_SCALE_CYCLE.swap(0, Ordering::Relaxed)
+}
+
+/// Windows display scale (%) of the monitor currently holding the pointer
+/// (falling back to the primary monitor; 100% if unavailable).
+pub fn cursor_monitor_scale_percent() -> u32 {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTOPRIMARY};
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    let mut pt = POINT::default();
+    let _ = unsafe { GetCursorPos(&mut pt) };
+    let mon = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY) };
+    let (mut dx, mut dy) = (0u32, 0u32);
+    if unsafe { GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) }.is_ok() && dx >= 96 {
+        return ((dx * 100 + 48) / 96).clamp(100, 500);
+    }
+    100
+}
+
+/// Windows display scale (%) for an open window's current monitor.
+pub fn hwnd_scale_percent(hwnd: HWND) -> u32 {
+    let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) };
+    if dpi >= 96 {
+        ((dpi * 100 + 48) / 96).clamp(100, 500)
+    } else {
+        100
+    }
+}
+/// Dedicated message-only (`HWND_MESSAGE`) window on the UI thread that owns
+/// the `AddClipboardFormatListener` subscription and delayed-render clipboard
+/// callbacks (`WM_CLIPBOARDUPDATE`, `WM_RENDERFORMAT`, `WM_DESTROYCLIPBOARD`).
+///
+/// Keeping clipboard listening on a message-only window instead of the visible
+/// session `HWND` guarantees:
+/// 1. Workspace tabs (`WS_CHILD` under the launcher process, hidden via
+///    `SW_HIDE` or reparented on pop-out) never lose clipboard updates.
+/// 2. `--per-monitor` mode (multiple `Window`s in one process) registers only
+///    ONE clipboard listener instead of firing duplicate notifications.
+static CLIP_HWND: AtomicIsize = AtomicIsize::new(0);
+
+unsafe fn ensure_clipboard_window(hinstance: HINSTANCE) {
+    if CLIP_HWND.load(Ordering::Acquire) != 0 {
+        return;
+    }
+    let class_name = w!("rdpioClipboard");
+    let wc = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        lpfnWndProc: Some(clip_wndproc),
+        hInstance: hinstance,
+        lpszClassName: class_name,
+        ..Default::default()
+    };
+    let _ = RegisterClassExW(&wc);
+    match CreateWindowExW(
+        WINDOW_EX_STYLE(0),
+        class_name,
+        w!(""),
+        WINDOW_STYLE(0),
+        0,
+        0,
+        0,
+        0,
+        Some(HWND_MESSAGE),
+        None,
+        Some(hinstance),
+        None,
+    ) {
+        Ok(hwnd) => {
+            if let Err(e) = AddClipboardFormatListener(hwnd) {
+                tracing::warn!(error = %e, "AddClipboardFormatListener failed on message window");
+            }
+            CLIP_HWND.store(hwnd.0 as isize, Ordering::Release);
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "failed to create clipboard message window");
+        }
+    }
+}
+
+unsafe fn teardown_clipboard_window() {
+    let raw = CLIP_HWND.swap(0, Ordering::AcqRel);
+    if raw != 0 {
+        let hwnd = HWND(raw as *mut c_void);
+        let _ = RemoveClipboardFormatListener(hwnd);
+        let _ = DestroyWindow(hwnd);
+    }
+}
+
+unsafe extern "system" fn clip_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_CLIPBOARDUPDATE => {
+            crate::session::clipboard_changed();
+            LRESULT(0)
+        }
+        WM_RENDERFORMAT | WM_RENDERALLFORMATS => {
+            let format = wparam.0 as u32;
+            if msg == WM_RENDERALLFORMATS || format == crate::clipboard::CF_HDROP {
+                let paths = crate::session::request_clipboard_files(
+                    std::time::Duration::from_secs(180),
+                );
+                if !paths.is_empty() {
+                    if msg == WM_RENDERALLFORMATS {
+                        if OpenClipboard(Some(hwnd)).is_ok() {
+                            crate::clipboard::render_hdrop(&paths);
+                            let _ = CloseClipboard();
+                        }
+                    } else {
+                        crate::clipboard::render_hdrop(&paths);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_DESTROYCLIPBOARD => {
+            crate::session::clipboard_files_discarded();
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
 /// Raw-input mouse registration is process-wide and done once.
 static RAW_REGISTERED: AtomicBool = AtomicBool::new(false);
 
@@ -767,9 +901,11 @@ impl Window {
                 // (The selftest's window shows without taking the focus.)
                 let _ = ShowWindow(hwnd, if SHOW_INACTIVE.load(Ordering::Relaxed) { SW_SHOWNOACTIVATE } else { SW_SHOW });
             }
-            // Get WM_CLIPBOARDUPDATE when the local clipboard changes, so we can
-            // re-advertise it to the remote session (clipboard redirection).
-            let _ = AddClipboardFormatListener(hwnd);
+            // Register ONE dedicated message-only clipboard listener window on
+            // the UI thread (pumped by `Window::pump` alongside this window),
+            // immune to `WS_CHILD` Workspace-tab parenting/hiding and safe in
+            // `--per-monitor` mode.
+            ensure_clipboard_window(hinstance);
             // Register for WM_TOUCH so the client can forward multi-touch input.
             let _ = RegisterTouchWindow(hwnd, windows::Win32::UI::Input::Touch::REGISTER_TOUCH_WINDOW_FLAGS(0));
             // Screen on/off and lock/unlock: while no one can see the picture,
@@ -798,6 +934,22 @@ impl Window {
     /// The raw `HWND` value, for handing to the GPU backend.
     pub fn hwnd_raw(&self) -> isize {
         self.hwnd.0 as isize
+    }
+
+    /// Raw `HWND` of this process's dedicated clipboard window (for owning
+    /// clipboard writes / delayed-render `CF_HDROP`), falling back to `hwnd`.
+    pub fn clipboard_hwnd_raw(&self) -> isize {
+        let clip = CLIP_HWND.load(Ordering::Acquire);
+        if clip != 0 {
+            clip
+        } else {
+            self.hwnd.0 as isize
+        }
+    }
+
+    /// Windows display scale (%) of the monitor this window is currently on.
+    pub fn scale_percent(&self) -> u32 {
+        hwnd_scale_percent(self.hwnd)
     }
 
     /// The rectangle of the monitor the window is (mostly) on.
@@ -1302,6 +1454,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_DESTROY => {
             let _ = RemovePropW(hwnd, TOPMOST_PROP);
             let _ = ClipCursor(None);
+            teardown_clipboard_window();
             PostQuitMessage(0);
             LRESULT(0)
         }
@@ -1351,6 +1504,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             const VK_K: usize = 0x4B;
             const VK_F: usize = 0x46;
             const VK_R: usize = 0x52;
+            // Ctrl+Alt+Shift+S: cycle remote Windows DPI display scale (RDP/W365)
+            // without conflicting with browser/editor Ctrl+Shift+* shortcuts.
+            if down
+                && wparam.0 == VK_S
+                && (GetKeyState(VK_CONTROL.0 as i32) as i16) < 0
+                && (GetKeyState(VK_SHIFT.0 as i32) as i16) < 0
+                && (GetKeyState(VK_MENU.0 as i32) as i16) < 0
+            {
+                SWALLOW_UP.store(wparam.0 as isize, Ordering::Relaxed);
+                if (lparam.0 & (1 << 30)) == 0 {
+                    DISPLAY_SCALE_CYCLE.fetch_add(1, Ordering::Relaxed);
+                    signal_frame();
+                }
+                return LRESULT(0);
+            }
             let hotkey = matches!(wparam.0, VK_Q | VK_M)
                 || (matches!(wparam.0, VK_S | VK_O | VK_K | VK_F | VK_R) && SYSTEM_KEYS_NEED_CAPTURE.load(Ordering::SeqCst));
             if down && hotkey && (GetKeyState(VK_CONTROL.0 as i32) as i16) < 0 && (GetKeyState(VK_SHIFT.0 as i32) as i16) < 0 {
@@ -1771,6 +1939,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 flags |= TS_SYNC_SCROLL_LOCK;
             }
             push_input(RawInput::SyncLockKeys { toggle_flags: flags });
+            // Re-sync the local clipboard to this session if it changed while
+            // another session or local app was active.
+            crate::session::sync_clipboard_on_focus();
             LRESULT(0)
         }
         WM_CLIPBOARDUPDATE => {

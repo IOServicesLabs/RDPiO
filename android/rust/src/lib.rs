@@ -61,6 +61,9 @@ mod rng;
 #[path = "../../../crates/rdp-client/src/session.rs"]
 #[allow(dead_code)]
 mod session;
+#[path = "../../../crates/rdp-client/src/shortpath_capture.rs"]
+#[allow(dead_code)]
+mod shortpath_capture;
 #[path = "../../../crates/rdp-client/src/stun.rs"]
 #[allow(dead_code)]
 mod stun;

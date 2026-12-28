@@ -15,6 +15,8 @@ pub const CS_NET: u16 = 0xC003;
 pub const CS_CLUSTER: u16 = 0xC004;
 /// `CS_MONITOR` — client monitor data (2.2.1.3.6).
 pub const CS_MONITOR: u16 = 0xC005;
+/// `CS_MSGCHANNEL` — client message channel data (2.2.1.3.7).
+pub const CS_MSGCHANNEL: u16 = 0xC006;
 /// `CS_MULTITRANSPORT` — client multitransport channel data (2.2.1.3.8).
 pub const CS_MULTITRANSPORT: u16 = 0xC00A;
 
@@ -57,6 +59,12 @@ pub const TRANSPORTTYPE_UDPFECL: u32 = 0x0000_0004;
 /// `TRANSPORTTYPE_UDP_PREFERRED` — ask the server to prefer UDP for graphics once
 /// the side-band is up (the high-speed hint that keeps EGFX off TCP).
 pub const TRANSPORTTYPE_UDP_PREFERRED: u32 = 0x0000_0100;
+/// `SOFTSYNC_TCP_TO_UDP` — allow switching live dynamic virtual channels
+/// (`drdynvc`, including RDPGFX) from TCP/Reverse Connect onto the UDP
+/// multitransport tunnel via `DYNVC_SOFT_SYNC_REQUEST` / `RESPONSE` (MS-RDPEDYC
+/// 2.2.5). Required by AVD / Windows 365 Shortpath before the Cloud PC sends an
+/// Initiate Multitransport Request.
+pub const SOFTSYNC_TCP_TO_UDP: u32 = 0x0000_0200;
 
 /// Dynamic virtual channel manager name — carries RDPGFX, RDPSND, CLIPRDR, etc.
 pub const DRDYNVC_CHANNEL: &str = "drdynvc";
@@ -451,12 +459,21 @@ pub struct ClientMultitransportData {
 
 impl ClientMultitransportData {
     /// Advertise reliable + lossy UDP and ask the server to prefer UDP for the
-    /// graphics channel — the high-speed profile that lets EGFX ride the lossy
-    /// side-band instead of TCP. (`SOFTSYNC_TCP_TO_UDP` is intentionally left
-    /// out: we don't implement transitioning live TCP channels onto UDP.)
+    /// graphics channel — the high-speed profile for direct LAN hosts.
     pub fn enabled() -> Self {
         Self {
             flags: TRANSPORTTYPE_UDPFECR | TRANSPORTTYPE_UDPFECL | TRANSPORTTYPE_UDP_PREFERRED,
+        }
+    }
+
+    /// W365 / AVD Shortpath profile matching the Windows App (`rdclientax.dll`):
+    /// reliable UDP (`UDPFECR`) + `UDP_PREFERRED` + `SOFTSYNC_TCP_TO_UDP`
+    /// (`0x0301`). Advertising `SOFTSYNC_TCP_TO_UDP` (along with `CS_MSGCHANNEL`)
+    /// is what prompts a Reverse Connect Cloud PC to issue an Initiate
+    /// Multitransport Request and Soft-Sync `drdynvc` onto the UDP tunnel.
+    pub fn shortpath() -> Self {
+        Self {
+            flags: TRANSPORTTYPE_UDPFECR | TRANSPORTTYPE_UDP_PREFERRED | SOFTSYNC_TCP_TO_UDP,
         }
     }
 
@@ -473,7 +490,7 @@ impl ClientMultitransportData {
 
 /// Concatenate the client data blocks into the user-data payload that the GCC
 /// Conference Create Request carries (block order matters: core, security,
-/// network, cluster, monitor, multitransport).
+/// network, cluster, monitor, optional msgchannel, multitransport).
 pub fn encode_client_data(
     core: &ClientCoreData,
     security: &ClientSecurityData,
@@ -488,6 +505,11 @@ pub fn encode_client_data(
     network.encode(&mut out);
     cluster.encode(&mut out);
     monitors.encode(&mut out);
+    if multitransport.flags & SOFTSYNC_TCP_TO_UDP != 0 {
+        // TS_UD_CS_MSGCHANNEL (MS-RDPBCGR 2.2.1.3.7): header(4) + flags(4)=0.
+        header(CS_MSGCHANNEL, 8, &mut out);
+        put_u32(0, &mut out);
+    }
     multitransport.encode(&mut out);
     out
 }
@@ -531,6 +553,8 @@ pub const SC_CORE: u16 = 0x0C01;
 pub const SC_SECURITY: u16 = 0x0C02;
 /// `SC_NET` — server network data (MCS channel ids).
 pub const SC_NET: u16 = 0x0C03;
+/// `SC_MSGCHANNEL` — server message channel data (MCS channel id).
+pub const SC_MSGCHANNEL: u16 = 0x0C04;
 
 /// `TS_UD_SC_CORE.earlyCapabilityFlags` bit (MS-RDPBCGR 2.2.1.4.2): the server
 /// supports skipping the MCS Channel Join Request / Confirm PDUs and, having set
@@ -553,6 +577,8 @@ pub struct RsaPublicKey {
 pub struct ServerData {
     /// The MCS I/O channel id (the global channel for share data).
     pub io_channel_id: u16,
+    /// Optional MCS message channel id from `SC_MSGCHANNEL` (0x0C04).
+    pub msg_channel_id: Option<u16>,
     /// MCS channel ids assigned to the virtual channels we requested, in order.
     pub channel_ids: Vec<u16>,
     pub version: u32,
@@ -678,6 +704,12 @@ pub fn parse_server_data(user_data: &[u8]) -> Option<ServerData> {
                     sd.channel_ids
                         .push(u16::from_le_bytes([payload[off], payload[off + 1]]));
                     off += 2;
+                }
+            }
+            SC_MSGCHANNEL if payload.len() >= 2 => {
+                let id = u16::from_le_bytes([payload[0], payload[1]]);
+                if id != 0 {
+                    sd.msg_channel_id = Some(id);
                 }
             }
             _ => {}

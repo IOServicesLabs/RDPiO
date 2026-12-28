@@ -45,12 +45,37 @@ pub(crate) static CLIPBOARD_DIRTY: AtomicBool = AtomicBool::new(false);
 /// Set by the clipboard provider just before it writes a *remote* paste into the
 /// local clipboard, so the resulting change notification isn't echoed back to
 /// the server (which would loop). Consumed by [`clipboard_changed`].
-#[cfg(any(windows, target_os = "android"))]
+/// On Windows, sequence-number tracking in [`crate::clipboard`] replaces this
+/// boolean so multi-session contention or coalesced `WM_CLIPBOARDUPDATE`
+/// messages can never lose a local copy.
+#[cfg(target_os = "android")]
 pub(crate) static CLIPBOARD_SUPPRESS: AtomicBool = AtomicBool::new(false);
 
 /// Note a local clipboard change (called from the window's clipboard listener),
 /// unless it was self-induced by applying a remote paste.
-#[cfg(any(windows, target_os = "android"))]
+#[cfg(windows)]
+pub(crate) fn clipboard_changed() {
+    if !crate::clipboard::is_local_clipboard_change() {
+        return; // our own SetClipboardData — don't echo it back
+    }
+    CLIPBOARD_DIRTY.store(true, Ordering::SeqCst);
+    crate::net_wait::worker_wake::signal();
+}
+
+/// Re-check the local clipboard when this session window gains focus so
+/// switching back to an earlier open session immediately syncs any clipboard
+/// contents copied elsewhere while it was unfocused.
+#[cfg(windows)]
+pub(crate) fn sync_clipboard_on_focus() {
+    if crate::clipboard::should_announce_on_focus() {
+        CLIPBOARD_DIRTY.store(true, Ordering::SeqCst);
+        crate::net_wait::worker_wake::signal();
+    }
+}
+
+/// Note a local clipboard change (called from the platform clipboard listener),
+/// unless it was self-induced by applying a remote paste.
+#[cfg(target_os = "android")]
 pub(crate) fn clipboard_changed() {
     if CLIPBOARD_SUPPRESS.swap(false, Ordering::SeqCst) {
         return; // our own SetClipboardData — don't echo it back
@@ -61,7 +86,7 @@ pub(crate) fn clipboard_changed() {
 
 /// Suppress the next local clipboard-change notification (the provider calls this
 /// before writing a remote paste locally).
-#[cfg(any(windows, target_os = "android"))]
+#[cfg(target_os = "android")]
 pub(crate) fn suppress_clipboard_echo() {
     CLIPBOARD_SUPPRESS.store(true, Ordering::SeqCst);
 }
@@ -612,7 +637,13 @@ pub fn activate<S: Read + Write>(
     // is set — i.e. a direct host we can open a UDP socket to; the UDP dial in the
     // session loop honours the same condition, so we never advertise a transport
     // we can't bring up.
-    let multitransport = if config.multitransport {
+    let multitransport = if config.shortpath {
+        tracing::info!(
+            "advertising CS_MSGCHANNEL + CS_MULTITRANSPORT (0x0301: UDP-R, UDP-preferred, \
+             Soft-Sync) for W365 Shortpath"
+        );
+        gcc::ClientMultitransportData::shortpath()
+    } else if config.multitransport {
         tracing::info!(
             "advertising CS_MULTITRANSPORT (UDP-R/UDP-L, UDP-preferred) — soliciting an \
              Initiate Multitransport Request"
@@ -1129,16 +1160,15 @@ impl ActiveSession {
         let Some(cliprdr_id) = self.info.channel_id(rdp_pdu::gcc::CLIPRDR_CHANNEL) else {
             return Ok(());
         };
-        let has_text = self.clipboard.provider.get_text().is_some();
-        let files = self.clipboard.provider.get_files();
-        let has_files = !files.is_empty();
-        let has_image = self.clipboard.provider.get_image().is_some();
+        let (has_text, has_files, has_image) = self.clipboard.provider.available_formats();
+        #[cfg(windows)]
+        crate::clipboard::note_announced_seq();
         // What we advertise here decides whether the session ever asks for the
         // data at all, so it is the first thing to check when a copy silently
         // does nothing on the far side.
         tracing::info!(
             text = has_text,
-            files = files.len(),
+            files = has_files,
             image = has_image,
             "local clipboard changed; advertising to the session"
         );
@@ -2598,6 +2628,29 @@ pub fn run_graphics_session<S: Read + Write, F: FrameSink>(
     // by our decode time. Adaptive pacing now lives in the decode loop.
     let mut total_frames = 0u32;
     let mut last_ack = std::time::Instant::now();
+    // Per-frame StartFrame arrival timestamps for MS-RDPEGFX QoE acks (v10+).
+    let qoe_epoch = std::time::Instant::now();
+    let mut frame_starts: std::collections::VecDeque<(u32, std::time::Instant)> =
+        std::collections::VecDeque::with_capacity(16);
+    let record_start = |starts: &mut std::collections::VecDeque<(u32, std::time::Instant)>, id: u32, at: std::time::Instant| {
+        if starts.len() >= 16 {
+            starts.pop_front();
+        }
+        starts.push_back((id, at));
+    };
+    let qoe_timing = |starts: &mut std::collections::VecDeque<(u32, std::time::Instant)>, id: u32, now: std::time::Instant, in_flight: u64| -> (u32, u16, u16) {
+        let start = starts
+            .iter()
+            .position(|(fid, _)| *fid == id)
+            .and_then(|idx| starts.remove(idx))
+            .map(|(_, t)| t)
+            .unwrap_or(now);
+        let ts_ms = start.saturating_duration_since(qoe_epoch).as_millis() as u32;
+        let diff_se = now.saturating_duration_since(start).as_millis().min(u16::MAX as u128) as u16;
+        // Approximate render queue delay (1 ms when caught up; scaled with frames in flight).
+        let diff_edr = (in_flight.min(30) as u16).saturating_mul(2).max(1);
+        (ts_ms, diff_se, diff_edr)
+    };
     // Decode progress shared with `run_decode_loop` (through `metrics`). When
     // decode falls more than ACK_ALLOWANCE frames behind, acks wait in
     // `ack_gate` until it catches up, or ACK_HOLD_MAX at most.
@@ -2618,6 +2671,9 @@ pub fn run_graphics_session<S: Read + Write, F: FrameSink>(
     let mut udp: Option<crate::udp::UdpTunnel> = None;
     // The tunnel's socket isn't in the worker's event wait: poll it.
     let mut udp_polled = true;
+    // True once the server's `DYNVC_SOFT_SYNC_REQUEST` has switched live TCP
+    // dynamic virtual channels (`graphics`) onto the UDP multitransport tunnel.
+    let mut udp_soft_synced = false;
     let mut udp_graphics = GraphicsChannel::with_caps(gfx_caps);
     // Network back-pressure for the UDP graphics path: on a lossy link (host on
     // Wi-Fi) a fast client's decode backlog stays ~0, so the only thing that
@@ -2814,7 +2870,12 @@ pub fn run_graphics_session<S: Read + Write, F: FrameSink>(
                 };
                 drained += 1;
                 if !payload.is_empty() {
-                    let out = udp_graphics.process(&payload);
+                    let active_udp_gfx = if udp_soft_synced {
+                        &mut graphics
+                    } else {
+                        &mut udp_graphics
+                    };
+                    let out = active_udp_gfx.process(&payload);
                     for resp in &out.responses {
                         let _ = tunnel.send(resp);
                     }
@@ -2825,16 +2886,26 @@ pub fn run_graphics_session<S: Read + Write, F: FrameSink>(
                     // server soft-syncs the channel onto.
                     for msg in &out.audio_output {
                         for resp in session.process_audio_dvc(msg) {
-                            for piece in udp_graphics.wrap_audio_output(&resp).into_iter().flatten() {
+                            for piece in active_udp_gfx.wrap_audio_output(&resp).into_iter().flatten() {
                                 let _ = tunnel.send(&piece);
                             }
                         }
                     }
-                    // No proactive formats send: like mstsc/FreeRDP, the client
-                    // advertises its formats exactly once — in reply to the
-                    // server's Server Audio Formats PDU (handled above) — never
-                    // before it. A second Client Audio Formats PDU resets the
-                    // server's rdpsnd state after Training and stalls the waves.
+                    // Also service audio input & camera if Soft-Synced onto UDP.
+                    for msg in &out.audio_input {
+                        for resp in audio_in.process(msg) {
+                            for piece in active_udp_gfx.wrap_audio_input(&resp).into_iter().flatten() {
+                                let _ = tunnel.send(&piece);
+                            }
+                        }
+                    }
+                    for msg in &out.camera {
+                        for resp in camera.process(msg) {
+                            for piece in active_udp_gfx.wrap_camera(&resp).into_iter().flatten() {
+                                let _ = tunnel.send(&piece);
+                            }
+                        }
+                    }
                     // Fold this window's transport stats into the congestion
                     // controller, then report `decode backlog + network bias` as
                     // the RDPGFX queueDepth so the server paces down under loss.
@@ -2858,6 +2929,9 @@ pub fn run_graphics_session<S: Read + Write, F: FrameSink>(
                     let (in_flight, depth) =
                         ack_progress(decode_queue, &backlog, congestion.queue_depth_bias());
                     for command in &out.commands {
+                        if let GfxCommand::StartFrame { frame_id, .. } = command {
+                            record_start(&mut frame_starts, *frame_id, std::time::Instant::now());
+                        }
                         if let GfxCommand::EndFrame { frame_id } = command {
                             if let Some(m) = metrics.as_ref() {
                                 m.record_frame_received();
@@ -2865,13 +2939,18 @@ pub fn run_graphics_session<S: Read + Write, F: FrameSink>(
                             }
                             // Decode too far behind: held, sent from the
                             // release step before the next read.
-                            if !ack_gate.admit(*frame_id, true, in_flight, std::time::Instant::now()) {
+                            let now = std::time::Instant::now();
+                            if !ack_gate.admit(*frame_id, true, in_flight, now) {
                                 continue;
                             }
                             total_frames += 1;
-                            if let Some(ack) = udp_graphics.frame_ack(*frame_id, total_frames, depth)
+                            if let Some(ack) = active_udp_gfx.frame_ack(*frame_id, total_frames, depth)
                             {
                                 let _ = tunnel.send(&ack);
+                            }
+                            let (ts_ms, diff_se, diff_edr) = qoe_timing(&mut frame_starts, *frame_id, now, in_flight);
+                            if let Some(qoe) = active_udp_gfx.qoe_frame_ack(*frame_id, ts_ms, diff_se, diff_edr) {
+                                let _ = tunnel.send(&qoe);
                             }
                         }
                     }
@@ -2889,17 +2968,23 @@ pub fn run_graphics_session<S: Read + Write, F: FrameSink>(
         }
         if tunnel_dead {
             udp = None;
+            udp_soft_synced = false;
             if let Some(w) = wait.as_mut() {
                 w.unwatch_also();
             }
         }
 
-        // Flush anything the hosted DVC redirector (Teams WebRTC add-in)
-        // produced asynchronously on its own threads out to the server over the
-        // static drdynvc channel. Empty (a no-op) unless a redirector is wired
-        // in and has queued bytes.
+        // Flush anything the hosted DVC redirector (Teams WebRTC add-in /
+        // SlimCore / MMR) produced asynchronously on its own threads out to
+        // the server — over UDP if Soft-Synced, otherwise static drdynvc.
         if let Some(ch) = dvc_channel {
             for pdu in graphics.poll_redirector() {
+                if udp_soft_synced {
+                    if let Some(tunnel) = udp.as_mut() {
+                        let _ = tunnel.send(&pdu);
+                        continue;
+                    }
+                }
                 session.send_dvc(stream, ch, &pdu)?;
             }
         }
@@ -2919,16 +3004,25 @@ pub fn run_graphics_session<S: Read + Write, F: FrameSink>(
                     last_ack = now;
                     if via_udp {
                         let depth = queue_depth_bytes(q.bytes_in_flight(), congestion.queue_depth_bias());
+                        let active_udp_gfx = if udp_soft_synced { &graphics } else { &udp_graphics };
                         if let (Some(tunnel), Some(ack)) =
-                            (udp.as_mut(), udp_graphics.frame_ack(frame_id, total_frames, depth))
+                            (udp.as_mut(), active_udp_gfx.frame_ack(frame_id, total_frames, depth))
                         {
                             let _ = tunnel.send(&ack);
+                            let (ts_ms, diff_se, diff_edr) = qoe_timing(&mut frame_starts, frame_id, now, in_flight);
+                            if let Some(qoe) = active_udp_gfx.qoe_frame_ack(frame_id, ts_ms, diff_se, diff_edr) {
+                                let _ = tunnel.send(&qoe);
+                            }
                         }
                     } else if let (Some(ch), Some(ack)) = (
                         dvc_channel,
                         graphics.frame_ack(frame_id, total_frames, queue_depth_bytes(q.bytes_in_flight(), 0)),
                     ) {
                         session.send_dvc(stream, ch, &ack)?;
+                        let (ts_ms, diff_se, diff_edr) = qoe_timing(&mut frame_starts, frame_id, now, in_flight);
+                        if let Some(qoe) = graphics.qoe_frame_ack(frame_id, ts_ms, diff_se, diff_edr) {
+                            session.send_dvc(stream, ch, &qoe)?;
+                        }
                     }
                 }
                 if ack_gate.is_empty() {
@@ -3019,19 +3113,42 @@ pub fn run_graphics_session<S: Read + Write, F: FrameSink>(
             note_session_events(&plaintext);
             capture_reconnect_cookie(&plaintext, sink);
             // Watch for the server's Initiate Multitransport Request (MS-RDPEMT).
-            // The parse is conservative (24..=64 bytes, valid protocol id) so it
-            // can't disturb the normal share-PDU path; any failure leaves graphics
-            // on TCP. For a direct host we dial the UDP side-band; for W365 there's
-            // no direct address, so we log the request_id/cookie length — the input
-            // to the Shortpath (TURN relay + ICE rendezvous) path being built.
-            if udp.is_none() && (24..=64).contains(&plaintext.len()) {
+            // On W365 Shortpath this PDU can exceed 64 bytes when carrying ICE
+            // candidates / custom port range; `InitiateRequest::parse` enforces
+            // `SEC_TRANSPORT_REQ` for packets > 64 B so Share PDUs can't false-match.
+            if udp.is_none() && plaintext.len() >= 24 {
                 if let Some(req) = rdp_pdu::multitransport::InitiateRequest::parse(&plaintext) {
                     tracing::info!(
                         request_id = req.request_id,
+                        protocol = format!("{:#06x}", req.requested_protocol),
+                        flags = format!("{:#06x}", req.flags),
+                        ice_data = req.has_ice_data(),
+                        port_range = ?req.port_range,
+                        extra_len = req.extra_data.len(),
                         lossy = req.is_lossy(),
                         cookie_len = req.security_cookie.len(),
                         has_dial = udp_dial.is_some(),
                         "Initiate Multitransport Request received"
+                    );
+                    #[cfg(windows)]
+                    let has_nano_ice = udp_dial.as_ref().and_then(|d| d.nano_ice.as_ref()).is_some();
+                    #[cfg(not(windows))]
+                    let has_nano_ice = false;
+                    crate::shortpath_capture::record(
+                        "multitransport_req",
+                        serde_json::json!({
+                            "request_id": req.request_id,
+                            "protocol": format!("{:#06x}", req.requested_protocol),
+                            "flags": format!("{:#06x}", req.flags),
+                            "ice_data": req.has_ice_data(),
+                            "port_range": req.port_range,
+                            "extra_len": req.extra_data.len(),
+                            "lossy": req.is_lossy(),
+                            "cookie_len": req.security_cookie.len(),
+                            "has_dial": udp_dial.is_some(),
+                            "dial_server": udp_dial.as_ref().map(|d| d.server.clone()),
+                            "has_nano_ice": has_nano_ice,
+                        }),
                     );
                     // Whatever happens next, the server is now waiting on our
                     // Initiate Multitransport Response (2.2.15.2). Declining
@@ -3042,6 +3159,14 @@ pub fn run_graphics_session<S: Read + Write, F: FrameSink>(
                     // RDPEMT tunnel create is what signals success here.)
                     let mut decline = |reason: &str| {
                         tracing::info!(reason, "declining multitransport request");
+                        crate::shortpath_capture::record(
+                            "multitransport_outcome",
+                            serde_json::json!({
+                                "request_id": req.request_id,
+                                "outcome": "declined",
+                                "reason": reason,
+                            }),
+                        );
                         let resp = rdp_pdu::multitransport::response(
                             req.request_id,
                             rdp_pdu::multitransport::HR_E_ABORT,
@@ -3065,37 +3190,101 @@ pub fn run_graphics_session<S: Read + Write, F: FrameSink>(
                         continue;
                     }
                     if let Some(dial) = udp_dial.as_ref() {
-                        match crate::udp::UdpTunnel::connect(
-                            &dial.server,
-                            &dial.hostname,
-                            dial.accept_invalid_cert,
-                            req.request_id,
-                            &req.security_cookie,
-                            req.is_lossy(),
-                            dial.debug,
-                        ) {
+                        #[cfg(windows)]
+                        let (dial_res, via) = if let Some(ice) = dial.nano_ice.as_ref() {
+                            tracing::info!(
+                                host = %dial.hostname,
+                                "dialing RDP-UDP + RDPEMT tunnel over W365 Shortpath NanoICE"
+                            );
+                            (
+                                crate::udp::UdpTunnel::connect_over_nano_ice(
+                                    std::sync::Arc::clone(ice),
+                                    &dial.hostname,
+                                    dial.accept_invalid_cert,
+                                    req.request_id,
+                                    &req.security_cookie,
+                                    req.is_lossy(),
+                                    dial.debug,
+                                ),
+                                "nano_ice",
+                            )
+                        } else if !dial.server.is_empty() {
+                            (
+                                crate::udp::UdpTunnel::connect(
+                                    &dial.server,
+                                    &dial.hostname,
+                                    dial.accept_invalid_cert,
+                                    req.request_id,
+                                    &req.security_cookie,
+                                    req.is_lossy(),
+                                    dial.debug,
+                                ),
+                                "direct_udp",
+                            )
+                        } else {
+                            (
+                                Err(std::io::Error::other(
+                                    "no direct UDP address or NanoICE session",
+                                )),
+                                "none",
+                            )
+                        };
+                        #[cfg(not(windows))]
+                        let (dial_res, via) = if !dial.server.is_empty() {
+                            (
+                                crate::udp::UdpTunnel::connect(
+                                    &dial.server,
+                                    &dial.hostname,
+                                    dial.accept_invalid_cert,
+                                    req.request_id,
+                                    &req.security_cookie,
+                                    req.is_lossy(),
+                                    dial.debug,
+                                ),
+                                "direct_udp",
+                            )
+                        } else {
+                            (
+                                Err(std::io::Error::other("no direct UDP address")),
+                                "none",
+                            )
+                        };
+                        match dial_res {
                             Ok(tunnel) => {
-                                tracing::info!("UDP multitransport tunnel established");
-                                // Its datagrams wake the worker (no polling).
-                                udp_polled = match wait.as_mut().map(|w| w.watch_also(tunnel.raw_socket())) {
-                                    Some(Ok(())) => false,
-                                    Some(Err(e)) => {
-                                        tracing::warn!(error = %e, "UDP socket event registration failed; polling it");
-                                        true
-                                    }
-                                    None => true,
+                                tracing::info!(via, "UDP multitransport tunnel established");
+                                crate::shortpath_capture::record(
+                                    "multitransport_outcome",
+                                    serde_json::json!({
+                                        "request_id": req.request_id,
+                                        "outcome": "udp_established",
+                                        "via": via,
+                                        "server": dial.server,
+                                    }),
+                                );
+                                // If backed by a direct UDP socket, register it
+                                // on the event wait; NanoICE wakes us directly
+                                // via `worker_wake::signal()` on inbound packets.
+                                udp_polled = match (wait.as_mut(), tunnel.raw_socket()) {
+                                    (Some(w), Some(sock)) => match w.watch_also(sock) {
+                                        Ok(()) => false,
+                                        Err(e) => {
+                                            tracing::warn!(error = %e, "UDP socket event registration failed; polling it");
+                                            true
+                                        }
+                                    },
+                                    (_, None) => false,
+                                    (None, Some(_)) => true,
                                 };
                                 udp = Some(tunnel);
                             }
                             Err(e) => {
                                 tracing::warn!(error = %e, "UDP side-band failed; staying on TCP");
-                                decline("UDP dial failed");
+                                decline(&format!("UDP dial failed: {e}"));
                             }
                         }
                     } else {
                         tracing::info!(
-                            "no direct UDP address (W365 Reverse Connect) — this request_id/cookie \
-                             feeds the Shortpath TURN/rendezvous tunnel (next step)"
+                            "no direct UDP address (W365 Reverse Connect) — declining multitransport"
                         );
                         decline("no direct UDP address");
                     }
@@ -3142,6 +3331,40 @@ pub fn run_graphics_session<S: Read + Write, F: FrameSink>(
         let out = graphics.process(&dvc_msg);
         for resp in &out.responses {
             session.send_dvc(stream, channel, resp)?;
+        }
+        // Soft-Sync (MS-RDPEDYC 2.2.5): switch live dynamic channels onto the
+        // established UDP multitransport tunnel (or decline with 0 tunnels to
+        // stay cleanly on TCP).
+        if let Some(req) = out.soft_sync_request.as_ref() {
+            let wants_udp_r = req
+                .tunnels
+                .iter()
+                .any(|t| t.tunnel_type == rdp_channels::drdynvc::TUNNELTYPE_UDPFECR);
+            let switch_tunnels: Vec<u32> = if udp.is_some() && wants_udp_r {
+                udp_soft_synced = true;
+                vec![rdp_channels::drdynvc::TUNNELTYPE_UDPFECR]
+            } else {
+                Vec::new()
+            };
+            tracing::info!(
+                flags = format!("{:#06x}", req.flags),
+                requested_tunnels = ?req.tunnels.iter().map(|t| (t.tunnel_type, t.dvc_ids.len())).collect::<Vec<_>>(),
+                switched = ?switch_tunnels,
+                "answering DYNVC_SOFT_SYNC_REQUEST"
+            );
+            crate::shortpath_capture::record(
+                "soft_sync",
+                serde_json::json!({
+                    "flags": format!("{:#06x}", req.flags),
+                    "requested": req.tunnels.iter().map(|t| serde_json::json!({
+                        "tunnel_type": t.tunnel_type,
+                        "dvc_ids": t.dvc_ids,
+                    })).collect::<Vec<_>>(),
+                    "switched": switch_tunnels,
+                }),
+            );
+            let resp = rdp_channels::drdynvc::soft_sync_response(&switch_tunnels);
+            session.send_dvc(stream, channel, &resp)?;
         }
         // The camera enumerator just opened (its create response is out):
         // MS-RDPECAM version negotiation is ours to begin.
@@ -3248,6 +3471,19 @@ pub fn run_graphics_session<S: Read + Write, F: FrameSink>(
         // decode thread — a move, no copy of the tile payloads.
         let (in_flight, depth) = ack_progress(decode_queue, &backlog, 0);
         for command in &out.commands {
+            if let GfxCommand::CapsConfirm { version, flags } = command {
+                crate::shortpath_capture::record(
+                    "egfx_caps_confirm",
+                    serde_json::json!({
+                        "version": format!("{version:#010x}"),
+                        "flags": format!("{flags:#010x}"),
+                        "qoe_ack": *version >= rdp_pdu::gfx::CAPVERSION_10,
+                    }),
+                );
+            }
+            if let GfxCommand::StartFrame { frame_id, .. } = command {
+                record_start(&mut frame_starts, *frame_id, std::time::Instant::now());
+            }
             if let GfxCommand::EndFrame { frame_id } = command {
                 if let Some(m) = metrics.as_ref() {
                     m.record_frame_received();
@@ -3272,6 +3508,10 @@ pub fn run_graphics_session<S: Read + Write, F: FrameSink>(
                 last_ack = now;
                 if let Some(ack) = graphics.frame_ack(*frame_id, total_frames, depth) {
                     session.send_dvc(stream, channel, &ack)?;
+                }
+                let (ts_ms, diff_se, diff_edr) = qoe_timing(&mut frame_starts, *frame_id, now, in_flight);
+                if let Some(qoe) = graphics.qoe_frame_ack(*frame_id, ts_ms, diff_se, diff_edr) {
+                    session.send_dvc(stream, channel, &qoe)?;
                 }
             }
         }

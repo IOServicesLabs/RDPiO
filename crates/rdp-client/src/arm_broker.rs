@@ -21,7 +21,7 @@ use serde_json::Value;
 /// native client (`LaunchPartnerId: Windows365NativeClient`, version 2.0.1193).
 /// Easy to override once a capture confirms the exact strings the gateway wants.
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) RdClient";
-const MS_USER_AGENT: &str = "Windows365NativeClient/2.0.1193.0";
+const MS_USER_AGENT: &str = "Windows365NativeClient/2.0.1750.0";
 
 /// The connection details the gateway returns from `/api/arm/v2/connections`.
 /// Field names mirror the JSON the gateway emits (see FreeRDP `arm_fill_gateway_parameters`).
@@ -80,12 +80,21 @@ pub struct ShortpathConfig {
     pub turn_servers: Vec<TurnServer>,
     /// STUN servers as `host:port` (often empty — STUN rides the TURN server).
     pub stun_servers: Vec<String>,
+    /// Raw JSON string of `iceServersConfig` as returned by ARM `/connections`,
+    /// passed verbatim to `rdpnanoTransport.dll` (`ICESourceAdapter::ParseIceServers`).
+    pub raw_ice_servers_json: Option<String>,
     /// UDP port the Cloud PC listens on for RDP-UDP (`udpPort`).
     pub udp_port: Option<u16>,
     /// Opaque rendezvous location for exchanging ICE candidates with the host.
     pub client_rendezvous_location: Option<String>,
     /// Embedded JSON string carrying the multitransport/protocol config.
     pub protocol_config_json: Option<String>,
+    /// Parsed `TransportCapabilities.RDPLegacy.SmilesVersion` (e.g. 3).
+    pub smiles_version: u32,
+    /// Parsed `TransportCapabilities.RDPLegacy.RendezvousMode` (e.g. 4).
+    pub rendezvous_mode: u32,
+    /// Parsed `TransportCapabilities.RDPLegacy.NetworkInactivityTimeoutSeconds` (e.g. 22).
+    pub network_inactivity_timeout_s: u32,
 }
 
 impl ShortpathConfig {
@@ -218,7 +227,28 @@ fn parse_shortpath(v: &Value) -> ShortpathConfig {
             .map(String::from),
         ..Default::default()
     };
+    if let Some(p) = cfg.protocol_config_json.as_deref() {
+        if let Ok(pv) = serde_json::from_str::<Value>(p) {
+            if let Some(leg) = pv.pointer("/TransportCapabilities/RDPLegacy") {
+                cfg.smiles_version = leg
+                    .get("SmilesVersion")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as u32;
+                cfg.rendezvous_mode = leg
+                    .get("RendezvousMode")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as u32;
+                cfg.network_inactivity_timeout_s = leg
+                    .get("NetworkInactivityTimeoutSeconds")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as u32;
+            }
+        }
+    }
     if let Some(ice) = ice {
+        if !ice.is_null() {
+            cfg.raw_ice_servers_json = Some(ice.to_string());
+        }
         cfg.stun_enabled = ice.get("stunEnabled").and_then(Value::as_bool).unwrap_or(false);
         cfg.turn_enabled = ice.get("turnEnabled").and_then(Value::as_bool).unwrap_or(false);
         if let Some(arr) = ice.get("stunServers").and_then(Value::as_array) {
@@ -380,6 +410,7 @@ pub fn broker_connection(
         let mut fields = Vec::new();
         collect_json_fields("", &v, &mut fields);
         tracing::info!(fields = %fields.join("  "), "ARM /connections raw response fields");
+        crate::shortpath_capture::record("arm_response", crate::shortpath_capture::sanitize_json(&v));
     }
 
     let conn = parse_connection_response(&text)

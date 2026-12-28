@@ -36,13 +36,16 @@ pub trait DvcRedirector: Send {
     fn drain_outbound(&mut self) -> Vec<(u32, Vec<u8>)>;
 }
 
-/// Several redirectors behind the mux's single slot (e.g. the Teams engine and
-/// the Hyper handshake). Each channel belongs to the first member that claims
-/// and accepts it.
+/// Several redirectors behind the mux's single slot (e.g. Teams SlimCore,
+/// Multimedia Redirection, Teams WebRTC, and the Hyper handshake). Normal
+/// bidirectional channels belong to the first member that claims and accepts
+/// them; read-only desktop geometry channels (`MS-RDPEGT`) fan out to *every*
+/// member that claims them so MMR and Teams WebRTC can both track video rects
+/// concurrently on their own threads.
 #[derive(Default)]
 pub struct ChainRedirector {
     members: Vec<Box<dyn DvcRedirector>>,
-    owner: std::collections::HashMap<u32, usize>,
+    owner: std::collections::HashMap<u32, Vec<usize>>,
 }
 
 impl ChainRedirector {
@@ -57,24 +60,36 @@ impl DvcRedirector for ChainRedirector {
     }
 
     fn on_create(&mut self, channel_id: u32, name: &str) -> bool {
+        let broadcast = name.starts_with(rdp_channels::names::GEOMETRY_PREFIX);
+        let mut accepted = Vec::new();
         for (i, m) in self.members.iter_mut().enumerate() {
             if m.claims(name) && m.on_create(channel_id, name) {
-                self.owner.insert(channel_id, i);
-                return true;
+                accepted.push(i);
+                if !broadcast {
+                    break;
+                }
             }
         }
-        false
+        if accepted.is_empty() {
+            return false;
+        }
+        self.owner.insert(channel_id, accepted);
+        true
     }
 
     fn on_data(&mut self, channel_id: u32, message: &[u8]) {
-        if let Some(&i) = self.owner.get(&channel_id) {
-            self.members[i].on_data(channel_id, message);
+        if let Some(owners) = self.owner.get(&channel_id) {
+            for &i in owners {
+                self.members[i].on_data(channel_id, message);
+            }
         }
     }
 
     fn on_close(&mut self, channel_id: u32) {
-        if let Some(i) = self.owner.remove(&channel_id) {
-            self.members[i].on_close(channel_id);
+        if let Some(owners) = self.owner.remove(&channel_id) {
+            for i in owners {
+                self.members[i].on_close(channel_id);
+            }
         }
     }
 
@@ -122,5 +137,17 @@ mod tests {
         assert!(da.lock().unwrap().is_empty());
         assert_eq!(*db.lock().unwrap(), vec![(7, b"hi".to_vec())]);
         assert_eq!(chain.drain_outbound().len(), 2);
+    }
+
+    #[test]
+    fn geometry_channels_fan_out_to_all_claiming_members() {
+        let a = Fake { name: "Microsoft::Windows::RDS::Geometry::v08.01", ..Default::default() };
+        let b = Fake { name: "Microsoft::Windows::RDS::Geometry::v08.01", ..Default::default() };
+        let (da, db) = (a.data.clone(), b.data.clone());
+        let mut chain = ChainRedirector::new(vec![Box::new(a), Box::new(b)]);
+        assert!(chain.on_create(9, "Microsoft::Windows::RDS::Geometry::v08.01"));
+        chain.on_data(9, b"rect");
+        assert_eq!(*da.lock().unwrap(), vec![(9, b"rect".to_vec())]);
+        assert_eq!(*db.lock().unwrap(), vec![(9, b"rect".to_vec())]);
     }
 }

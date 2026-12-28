@@ -18,17 +18,88 @@
 
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use rdp_channels::cliprdr::{ClipFile, ClipboardProvider};
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardOwner, OpenClipboard,
-    SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardOwner,
+    GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard, SetClipboardData,
 };
 use windows::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
 };
 use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
+use windows::Win32::UI::WindowsAndMessaging::GetClassNameW;
+
+/// Win32 clipboard sequence number tracking for this process:
+/// - `our_seq`: the sequence number left by OUR last clipboard write (held
+///   under the mutex from `OpenClipboard` through `CloseClipboard`, so a
+///   concurrent `WM_CLIPBOARDUPDATE` never sees an unrecorded write and echoes
+///   it back, and a failed `OpenClipboard` or coalesced update from another
+///   session can never swallow a real change).
+/// - `last_announced`: the sequence number we last advertised to the remote
+///   session, so focusing an earlier session window re-syncs if and only if
+///   the local clipboard moved on while unfocused.
+#[derive(Default)]
+struct SeqTrack {
+    our_seq: Option<u32>,
+    last_announced: Option<u32>,
+}
+
+static CLIP_SEQ: Mutex<SeqTrack> = Mutex::new(SeqTrack {
+    our_seq: None,
+    last_announced: None,
+});
+
+fn clip_seq() -> std::sync::MutexGuard<'static, SeqTrack> {
+    CLIP_SEQ.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Whether the current Windows clipboard sequence number represents an
+/// external (local or other-session) change rather than our own last write.
+pub(crate) fn is_local_clipboard_change() -> bool {
+    let g = clip_seq();
+    let seq = unsafe { GetClipboardSequenceNumber() };
+    g.our_seq != Some(seq)
+}
+
+/// Whether focusing this session window should re-announce the local clipboard
+/// (something changed while unfocused, and it wasn't written by this session).
+pub(crate) fn should_announce_on_focus() -> bool {
+    let g = clip_seq();
+    let seq = unsafe { GetClipboardSequenceNumber() };
+    seq != 0 && g.our_seq != Some(seq) && g.last_announced != Some(seq)
+}
+
+/// Record that this session has advertised the current local clipboard state.
+pub(crate) fn note_announced_seq() {
+    let mut g = clip_seq();
+    g.last_announced = Some(unsafe { GetClipboardSequenceNumber() });
+}
+
+/// True if the current Windows clipboard owner is an `rdpio` clipboard/session
+/// window (in this process OR another open `rdpio` session). Used to avoid
+/// eagerly reading delayed-render `CF_HDROP` across two open sessions (which
+/// would trigger `WM_RENDERFORMAT` on the other session before anyone pastes).
+pub(crate) unsafe fn is_rdpio_clipboard_owner() -> bool {
+    let Ok(owner) = GetClipboardOwner() else {
+        return false;
+    };
+    if owner.0.is_null() {
+        return false;
+    }
+    let mut buf = [0u16; 64];
+    let n = GetClassNameW(owner, &mut buf) as usize;
+    if n == 0 {
+        return false;
+    }
+    let class = String::from_utf16_lossy(&buf[..n]);
+    matches!(
+        class.as_str(),
+        "rdpioClipboard" | "rdpioWindowClass" | "rdpioHyperClipboard"
+    )
+}
 
 /// Open the Windows clipboard, retrying briefly before giving up.
 ///
@@ -321,6 +392,21 @@ impl Drop for Win32Clipboard {
 }
 
 impl ClipboardProvider for Win32Clipboard {
+    fn available_formats(&mut self) -> (bool, bool, bool) {
+        // Lock-free probe (`IsClipboardFormatAvailable` never opens the global
+        // clipboard), eliminating multi-session `OpenClipboard` contention on
+        // `WM_CLIPBOARDUPDATE` and avoiding empty format lists under load.
+        unsafe {
+            let has_text = IsClipboardFormatAvailable(CF_UNICODETEXT).is_ok();
+            let has_image = IsClipboardFormatAvailable(CF_DIB).is_ok();
+            let owned_by_rdpio = (self.owner_hwnd != 0
+                && GetClipboardOwner().is_ok_and(|o| o.0 as isize == self.owner_hwnd))
+                || is_rdpio_clipboard_owner();
+            let has_files = !owned_by_rdpio && IsClipboardFormatAvailable(CF_HDROP).is_ok();
+            (has_text, has_files, has_image)
+        }
+    }
+
     fn get_text(&mut self) -> Option<String> {
         unsafe {
             if !open_clipboard_retrying(None) {
@@ -360,10 +446,13 @@ impl ClipboardProvider for Win32Clipboard {
         // 180 s paste timeout. There is also nothing to send: those files came
         // from the session, so offering them back is a loop.
         let roots: Vec<PathBuf> = unsafe {
-            if self.owner_hwnd != 0
-                && GetClipboardOwner().is_ok_and(|o| o.0 as isize == self.owner_hwnd)
+            if (self.owner_hwnd != 0
+                && GetClipboardOwner().is_ok_and(|o| o.0 as isize == self.owner_hwnd))
+                || is_rdpio_clipboard_owner()
             {
-                tracing::debug!("skipping clipboard enumeration; the session's own offer owns it");
+                tracing::debug!(
+                    "skipping clipboard file enumeration; an rdpio session owns the offer"
+                );
                 return Vec::new();
             }
             copied_paths().unwrap_or_default()
@@ -561,7 +650,11 @@ impl ClipboardProvider for Win32Clipboard {
         if formats.is_empty() {
             return;
         }
-        unsafe { set_clipboard_formats(&formats) };
+        let owner = (self.owner_hwnd != 0)
+            .then(|| HWND(self.owner_hwnd as *mut core::ffi::c_void));
+        unsafe {
+            set_clipboard_formats_owned(owner, &formats);
+        }
     }
 }
 
@@ -602,17 +695,21 @@ pub(crate) unsafe fn global_block(bytes: &[u8]) -> Option<HGLOBAL> {
 /// Windows asks that window for the data via `WM_RENDERFORMAT` if — and only
 /// if — something actually pastes.
 unsafe fn publish_delayed_hdrop(hwnd_raw: isize) {
-    crate::session::suppress_clipboard_echo();
+    let mut seq_guard = clip_seq();
     let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
     if !open_clipboard_retrying(Some(hwnd)) {
         tracing::warn!("could not open the clipboard to advertise session files");
         return;
     }
     let _ = EmptyClipboard(); // makes `hwnd` the clipboard owner
-    if SetClipboardData(CF_HDROP, None).is_err() {
+    let ok = SetClipboardData(CF_HDROP, None).is_ok();
+    if !ok {
         tracing::debug!("could not advertise delayed CF_HDROP");
     }
     let _ = CloseClipboard();
+    if ok {
+        seq_guard.our_seq = Some(GetClipboardSequenceNumber());
+    }
 }
 
 /// Satisfy a `WM_RENDERFORMAT` for `CF_HDROP`. Called on the UI thread from the
@@ -656,25 +753,93 @@ pub(crate) unsafe fn get_clipboard_bytes(format: u32) -> Option<Vec<u8>> {
     out
 }
 
+/// Compare clipboard payloads for content equality: `CF_UNICODETEXT` compares
+/// up to the first UTF-16 NUL (ignoring trailing `GlobalSize` padding), while
+/// binary formats (`CF_DIB`, etc.) compare byte-for-byte.
+fn clipboard_format_bytes_match(format: u32, current: &[u8], desired: &[u8]) -> bool {
+    if format == CF_UNICODETEXT {
+        let trim_nul = |b: &[u8]| -> Vec<u16> {
+            b.chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .take_while(|&u| u != 0)
+                .collect()
+        };
+        trim_nul(current) == trim_nul(desired)
+    } else {
+        current == desired
+    }
+}
+
+/// True if the local clipboard already holds the exact same tracked formats and
+/// payload bytes as `formats`. Skipping redundant writes prevents multi-session
+/// clipboard ping-pong loops (Session A → Local → Session B → Local → Session A).
+unsafe fn clipboard_already_matches(formats: &[(u32, Vec<u8>)]) -> bool {
+    if formats.is_empty() {
+        return false;
+    }
+    for tracked in [CF_UNICODETEXT, CF_DIB, CF_HDROP] {
+        let want = formats.iter().any(|(f, _)| *f == tracked);
+        let have = IsClipboardFormatAvailable(tracked).is_ok();
+        if want != have {
+            return false;
+        }
+    }
+    for (format, desired) in formats {
+        let Some(current) = get_clipboard_bytes(*format) else {
+            return false;
+        };
+        if !clipboard_format_bytes_match(*format, &current, desired) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Outcome of attempting to write remote formats to the local Windows clipboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClipboardWrite {
+    /// New data was written to the clipboard.
+    Written,
+    /// Skipped writing because the clipboard already held identical contents.
+    Unchanged,
+    /// Could not open or write to the clipboard (e.g. held by another app).
+    Failed,
+}
+
 /// Publish `formats` — `(format id, raw bytes)` — on the clipboard, replacing
 /// its contents, in one open/empty/set session so every format survives.
-pub(crate) unsafe fn set_clipboard_formats(formats: &[(u32, Vec<u8>)]) {
-    // Don't echo our own write back to the server as a "local change".
-    crate::session::suppress_clipboard_echo();
-    if !open_clipboard_retrying(None) {
+pub(crate) unsafe fn set_clipboard_formats_owned(
+    owner: Option<HWND>,
+    formats: &[(u32, Vec<u8>)],
+) -> ClipboardWrite {
+    let mut seq_guard = clip_seq();
+    if clipboard_already_matches(formats) {
+        seq_guard.our_seq = Some(GetClipboardSequenceNumber());
+        return ClipboardWrite::Unchanged;
+    }
+    if !open_clipboard_retrying(owner) {
         tracing::warn!("could not open the clipboard to apply the remote paste");
-        return;
+        return ClipboardWrite::Failed;
     }
     let _ = EmptyClipboard();
+    let mut any_set = false;
     for (format, bytes) in formats {
         if let Some(h) = global_block(bytes) {
-            if SetClipboardData(*format, Some(HANDLE(h.0))).is_err() {
+            if SetClipboardData(*format, Some(HANDLE(h.0))).is_ok() {
+                any_set = true;
+            } else {
                 // Ownership didn't transfer; reclaim the block.
                 let _ = GlobalFree(Some(h));
             }
         }
     }
     let _ = CloseClipboard();
+    if any_set {
+        seq_guard.our_seq = Some(GetClipboardSequenceNumber());
+        ClipboardWrite::Written
+    } else {
+        ClipboardWrite::Failed
+    }
 }
 
 #[cfg(test)]
@@ -806,5 +971,21 @@ mod tests {
             Win32Clipboard::safe_join(base, r"docs\ok.txt"),
             Some(PathBuf::from(r"C:\stage\docs\ok.txt"))
         );
+    }
+
+    #[test]
+    fn clipboard_text_match_ignores_global_size_tail_padding() {
+        // GlobalSize often rounds allocations up past the UTF-16 NUL terminator.
+        let desired: Vec<u8> = "hello\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let mut padded = desired.clone();
+        padded.extend_from_slice(&[0xAA, 0xBB, 0x00, 0x00]);
+        assert!(clipboard_format_bytes_match(CF_UNICODETEXT, &padded, &desired));
+
+        let other: Vec<u8> = "world\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert!(!clipboard_format_bytes_match(CF_UNICODETEXT, &padded, &other));
+
+        // Binary formats (CF_DIB) compare exact bytes.
+        assert!(clipboard_format_bytes_match(CF_DIB, &[1, 2, 3, 4], &[1, 2, 3, 4]));
+        assert!(!clipboard_format_bytes_match(CF_DIB, &[1, 2, 3, 4, 0], &[1, 2, 3, 4]));
     }
 }

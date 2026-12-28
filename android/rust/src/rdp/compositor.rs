@@ -17,7 +17,10 @@ use ndk::native_window::NativeWindow;
 use rdp_graphics::clearcodec::ClearDecoder;
 use rdp_graphics::progressive::ProgressiveDecoder;
 use rdp_graphics::surface::SurfaceTable;
-use rdp_pdu::gfx::{GfxCommand, CODECID_AVC420, CODECID_CAVIDEO, CODECID_CLEARCODEC, CODECID_UNCOMPRESSED};
+use rdp_pdu::gfx::{
+    GfxCommand, CODECID_AVC420, CODECID_AVC444, CODECID_AVC444V2, CODECID_CAVIDEO,
+    CODECID_CLEARCODEC, CODECID_UNCOMPRESSED,
+};
 
 use crate::rdp::avc::{self, AvcDecoder};
 use crate::rdp::damage::Damage;
@@ -242,6 +245,13 @@ impl Compositor {
                 let (w, h) = (dest.right.saturating_sub(dest.left), dest.bottom.saturating_sub(dest.top));
                 match *codec_id {
                     CODECID_AVC420 | CODECID_CAVIDEO => self.avc420(*surface_id, (ox, oy), bitmap),
+                    CODECID_AVC444 | CODECID_AVC444V2 => {
+                        if let Some(stream) = rdp_graphics::avc::parse_avc444(bitmap) {
+                            if stream.lc != rdp_graphics::avc::Avc444Lc::ChromaOnly {
+                                self.avc420_stream(*surface_id, (ox, oy), stream.stream1);
+                            }
+                        }
+                    }
                     CODECID_UNCOMPRESSED => {
                         if let Some(rgba) = rdp_graphics::bitmap::to_rgba(bitmap, w, h, 32, false) {
                             self.put(x, y, w as u32, h as u32, &rgba);
@@ -264,6 +274,15 @@ impl Compositor {
 
     fn avc420(&mut self, surface_id: u16, (ox, oy): (u32, u32), data: &[u8]) {
         let Some(stream) = rdp_graphics::avc::parse_avc420(data) else { return };
+        self.avc420_stream(surface_id, (ox, oy), stream);
+    }
+
+    fn avc420_stream(
+        &mut self,
+        surface_id: u16,
+        (ox, oy): (u32, u32),
+        stream: rdp_graphics::avc::Avc420Stream<'_>,
+    ) {
         if !self.h264.contains_key(&surface_id) {
             let (w, h) = self.surfaces.get(surface_id).map_or((self.width, self.height), |s| (s.width.max(1) as u32, s.height.max(1) as u32));
             match AvcDecoder::new(w, h) {

@@ -24,6 +24,70 @@ use rdp_pdu::rdpudp::{Action, Connection, FecHeader};
 use crate::congestion::RttEstimator;
 use crate::tls::TlsStream;
 
+/// Underlying datagram transport beneath [`UdpReliable`]: either a direct
+/// `UdpSocket` (LAN / VPN / managed-network Shortpath) or Microsoft's
+/// `rdpnanoTransport.dll` `NanoIceSession` (W365 public-network Shortpath over
+/// ICE/STUN/TURN + Smiles v3).
+enum DatagramLink {
+    Socket(UdpSocket),
+    #[cfg(windows)]
+    NanoIce {
+        session: Arc<crate::nano_ffi::NanoIceSession>,
+        /// Read timeout in microseconds; `u64::MAX` = blocking, `0` = non-blocking.
+        timeout_us: AtomicU64,
+    },
+}
+
+impl DatagramLink {
+    fn send(&self, data: &[u8]) -> io::Result<usize> {
+        match self {
+            DatagramLink::Socket(s) => s.send(data),
+            #[cfg(windows)]
+            DatagramLink::NanoIce { session, .. } => session.send_datagram(data),
+        }
+    }
+
+    fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            DatagramLink::Socket(s) => s.recv(buf),
+            #[cfg(windows)]
+            DatagramLink::NanoIce { session, timeout_us } => {
+                let us = timeout_us.load(Ordering::Relaxed);
+                let dur = match us {
+                    0 => None,
+                    u64::MAX => Some(Duration::from_secs(30)),
+                    v => Some(Duration::from_micros(v)),
+                };
+                session.recv_datagram(buf, dur)
+            }
+        }
+    }
+
+    fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
+        match self {
+            DatagramLink::Socket(s) => s.set_read_timeout(dur),
+            #[cfg(windows)]
+            DatagramLink::NanoIce { timeout_us, .. } => {
+                let us = match dur {
+                    None => u64::MAX,
+                    Some(d) => d.as_micros().min((u64::MAX - 1) as u128) as u64,
+                };
+                timeout_us.store(us, Ordering::Relaxed);
+                Ok(())
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn raw_socket(&self) -> Option<std::os::windows::io::RawSocket> {
+        use std::os::windows::io::AsRawSocket;
+        match self {
+            DatagramLink::Socket(s) => Some(s.as_raw_socket()),
+            DatagramLink::NanoIce { .. } => None,
+        }
+    }
+}
+
 /// Largest datagram we expect (path-MTU-sized RDP-UDP packets).
 const RECV_BUF: usize = 1500;
 /// How long to wait for each handshake datagram before retrying / giving up.
@@ -78,7 +142,7 @@ pub struct NetSample {
 /// (the enhancement falls back to TCP on loss), which is acceptable for the
 /// reliable control channel on a healthy network.
 struct UdpReliable {
-    socket: UdpSocket,
+    socket: DatagramLink,
     conn: Connection,
     inbox: VecDeque<u8>,
     last_retransmit: Instant,
@@ -204,15 +268,19 @@ impl Write for UdpReliable {
 }
 
 /// What the session loop needs to dial the UDP transport when the server's
-/// multitransport request arrives: the same host:port + TLS parameters as the
-/// main connection. `None` unless `--udp` is set.
-#[derive(Debug, Clone)]
+/// multitransport request arrives: either a direct `host:port` (LAN / managed
+/// Shortpath) or an active `NanoIceSession` (W365 public-network Shortpath).
+#[derive(Clone)]
 pub struct UdpDial {
+    /// Direct UDP `host:port`, if reachable directly (empty on public W365).
     pub server: String,
     pub hostname: String,
     pub accept_invalid_cert: bool,
     /// `--udp-debug`: log every RDP-UDP datagram's decoded header.
     pub debug: bool,
+    /// Active W365 Shortpath ICE/Smiles transport (`rdpnanoTransport.dll`).
+    #[cfg(windows)]
+    pub nano_ice: Option<Arc<crate::nano_ffi::NanoIceSession>>,
 }
 
 /// A connected UDP multitransport tunnel ready to carry RDPGFX.
@@ -245,6 +313,65 @@ impl UdpTunnel {
         let socket = UdpSocket::bind(("0.0.0.0", 0))?;
         crate::hyper_client::set_socket_buffers(&socket);
         socket.connect(server)?;
+        Self::connect_over_link(
+            DatagramLink::Socket(socket),
+            hostname,
+            accept_invalid_cert,
+            request_id,
+            cookie,
+            lossy,
+            debug,
+        )
+    }
+
+    /// Bring up the RDP-UDP + TLS + RDPEMT tunnel over an opened W365 Shortpath
+    /// `NanoIceSession` (`rdpnanoTransport.dll` ICE/TURN + Smiles v3).
+    #[cfg(windows)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn connect_over_nano_ice(
+        session: Arc<crate::nano_ffi::NanoIceSession>,
+        hostname: &str,
+        accept_invalid_cert: bool,
+        request_id: u32,
+        cookie: &[u8; 16],
+        lossy: bool,
+        debug: bool,
+    ) -> io::Result<Self> {
+        // Give the asynchronous ICE/Rendezvous handshake up to 5 s if it's still
+        // finishing candidate nomination when Initiate Multitransport arrives.
+        if !session.is_open() {
+            tracing::info!("waiting up to 5s for Shortpath NanoICE transport to open");
+            if !session.wait_opened(Duration::from_secs(5)) {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Shortpath NanoICE transport did not open within 5s",
+                ));
+            }
+        }
+        Self::connect_over_link(
+            DatagramLink::NanoIce {
+                session,
+                timeout_us: AtomicU64::new(HANDSHAKE_TIMEOUT.as_micros() as u64),
+            },
+            hostname,
+            accept_invalid_cert,
+            request_id,
+            cookie,
+            lossy,
+            debug,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn connect_over_link(
+        socket: DatagramLink,
+        hostname: &str,
+        accept_invalid_cert: bool,
+        request_id: u32,
+        cookie: &[u8; 16],
+        lossy: bool,
+        debug: bool,
+    ) -> io::Result<Self> {
         socket.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
 
         // Random initial sequence number for the handshake.
@@ -327,12 +454,17 @@ impl UdpTunnel {
         let n = tls.read(&mut resp)?;
         match rdp_channels::emt::parse_create_response(&resp[..n]) {
             Some(0) => {
-                // Tunnel is up. Drop the 5 s handshake timeout down to the steady
-                // poll cadence so `recv()` returns promptly when the tunnel is
-                // idle instead of stalling the whole session loop.
-                tls.get_ref()
-                    .socket
-                    .set_read_timeout(Some(STEADY_POLL_TIMEOUT))?;
+                // Tunnel is up. For a direct socket, drop the 5 s handshake
+                // timeout to the steady poll cadence; for NanoICE (which wakes
+                // the session worker via `worker_wake::signal()`), use
+                // non-blocking polls (`Some(Duration::ZERO)`) so an idle tunnel
+                // never stalls the event-driven loop.
+                let steady = match tls.get_ref().socket {
+                    DatagramLink::Socket(_) => Some(STEADY_POLL_TIMEOUT),
+                    #[cfg(windows)]
+                    DatagramLink::NanoIce { .. } => Some(Duration::ZERO),
+                };
+                tls.get_ref().socket.set_read_timeout(steady)?;
                 Ok(Self {
                     tls,
                     stats,
@@ -400,12 +532,12 @@ impl UdpTunnel {
         }
     }
 
-    /// The tunnel's UDP socket, for the session worker's event wait (which
-    /// makes it non-blocking: reads surface `WouldBlock`, like the idle
-    /// timeout before).
-    pub fn raw_socket(&self) -> std::os::windows::io::RawSocket {
-        use std::os::windows::io::AsRawSocket;
-        self.tls.get_ref().socket.as_raw_socket()
+    /// The tunnel's underlying UDP socket, if backed by a direct `UdpSocket`.
+    /// `None` for `NanoIce` (which wakes the session worker directly via
+    /// `worker_wake::signal()` whenever a datagram arrives).
+    #[cfg(windows)]
+    pub fn raw_socket(&self) -> Option<std::os::windows::io::RawSocket> {
+        self.tls.get_ref().socket.raw_socket()
     }
 
     /// Datagrams sent that the server hasn't acknowledged: retransmission

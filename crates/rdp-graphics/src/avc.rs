@@ -91,6 +91,11 @@ pub fn parse_avc420(buf: &[u8]) -> Option<Avc420Stream<'_>> {
 
 /// Parse an `RFX_AVC444_BITMAP_STREAM`: a 32-bit `(LC, stream1 length)` word,
 /// the first AVC420 stream, and — when `LC == 0` — a second one.
+///
+/// Per MS-RDPEGFX 2.2.4.5, `cbAvc420EncodedBitstream1` (the low 30 bits) is
+/// only required when `LC == 0` (`Both`); when `LC == 1` (`LumaOnly`) or
+/// `LC == 2` (`ChromaOnly`), Windows 11 / W365 may set it to `0` and place
+/// the single bitstream immediately in `buf[4..]`.
 pub fn parse_avc444(buf: &[u8]) -> Option<Avc444Stream<'_>> {
     let word = u32le(buf, 0)?;
     let len1 = (word & 0x3FFF_FFFF) as usize;
@@ -100,7 +105,13 @@ pub fn parse_avc444(buf: &[u8]) -> Option<Avc444Stream<'_>> {
         2 => Avc444Lc::ChromaOnly,
         _ => return None, // value 3 is reserved
     };
-    let stream1_bytes = buf.get(4..4 + len1)?;
+    let stream1_bytes = if lc == Avc444Lc::Both {
+        buf.get(4..4 + len1)?
+    } else if len1 == 0 {
+        buf.get(4..)?
+    } else {
+        buf.get(4..(4 + len1).min(buf.len()))?
+    };
     let stream1 = parse_avc420(stream1_bytes)?;
     let stream2 = if lc == Avc444Lc::Both {
         Some(parse_avc420(buf.get(4 + len1..)?)?)
@@ -195,6 +206,39 @@ mod tests {
         assert_eq!(s.lc, Avc444Lc::LumaOnly);
         assert!(s.stream2.is_none());
         assert_eq!(s.stream1.h264, &[0x00, 0x00, 0x01, 0x65]);
+    }
+
+    #[test]
+    fn avc444_luma_only_with_zero_len1_reads_tail() {
+        // Per MS-RDPEGFX 2.2.4.5, LC=1 may leave cbAvc420EncodedBitstream1 == 0
+        // and place the single AVC420 bitstream immediately in buf[4..].
+        let mut buf = Vec::new();
+        let word = 1u32 << 30; // LC=1, len1=0
+        buf.extend_from_slice(&word.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes()); // 0 region rects
+        buf.extend_from_slice(&[0x00, 0x00, 0x01, 0x67, 0x42]);
+        let s = parse_avc444(&buf).unwrap();
+        assert_eq!(s.lc, Avc444Lc::LumaOnly);
+        assert!(s.stream2.is_none());
+        assert_eq!(s.stream1.h264, &[0x00, 0x00, 0x01, 0x67, 0x42]);
+    }
+
+    #[test]
+    fn avc444_chroma_only_handles_zero_and_explicit_len1() {
+        let mut stream1 = Vec::new();
+        stream1.extend_from_slice(&0u32.to_le_bytes());
+        stream1.extend_from_slice(&[0x00, 0x00, 0x01, 0x61, 0x9A]);
+
+        for len1 in [0u32, stream1.len() as u32] {
+            let mut buf = Vec::new();
+            let word = (2u32 << 30) | len1; // LC=2 (ChromaOnly)
+            buf.extend_from_slice(&word.to_le_bytes());
+            buf.extend_from_slice(&stream1);
+            let s = parse_avc444(&buf).unwrap();
+            assert_eq!(s.lc, Avc444Lc::ChromaOnly);
+            assert!(s.stream2.is_none());
+            assert_eq!(s.stream1.h264, &[0x00, 0x00, 0x01, 0x61, 0x9A]);
+        }
     }
 
     #[test]

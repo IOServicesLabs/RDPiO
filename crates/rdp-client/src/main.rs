@@ -38,6 +38,7 @@ mod gateway;
 mod metrics;
 mod rng;
 mod session;
+mod shortpath_capture;
 mod timezone;
 #[cfg(windows)]
 mod camera_hub;
@@ -371,6 +372,9 @@ fn main() {
         return;
     }
 
+    if let Some(ref p) = args.shortpath_capture {
+        shortpath_capture::enable(p);
+    }
     if args.host.is_some() || args.w365 || args.feed.is_some() {
         // Windows opens a window and paints the live desktop. Other platforms
         // run the same protocol stack headless, logging decoded rectangles.
@@ -916,6 +920,68 @@ impl Default for QualityPreset {
     }
 }
 
+/// Remote Windows DPI display scale selection (`--display-scale` / `--scale`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DisplayScale {
+    /// Follow the local monitor's Windows DPI scale (at connect and on
+    /// `WM_DPICHANGED` when moving between laptop and external desktop monitors).
+    Auto,
+    /// Pin the remote desktop to a fixed Windows scale percentage (`100..=500`).
+    Fixed(u32),
+    /// Do not advertise a client scale factor; let the remote host keep its own.
+    ServerDefault,
+}
+
+/// Parse `--display-scale` / high-range `--scale` values:
+/// `auto`, `server`/`off`/`default`, percentages (`100`, `125%`, `150`, `200%`),
+/// or multipliers (`1.25x`, `1.5`, `2x`). Percentages are clamped to `100..=500`.
+pub(crate) fn parse_display_scale(raw: &str) -> Option<DisplayScale> {
+    let s = raw.trim().to_ascii_lowercase();
+    match s.as_str() {
+        "auto" => return Some(DisplayScale::Auto),
+        "server" | "off" | "default" => return Some(DisplayScale::ServerDefault),
+        _ => {}
+    }
+    if let Some(num) = s.strip_suffix('%') {
+        let v: f32 = num.trim().parse().ok()?;
+        if !v.is_finite() || v < 50.0 {
+            return None;
+        }
+        return Some(DisplayScale::Fixed((v.round() as u32).clamp(100, 500)));
+    }
+    if let Some(num) = s.strip_suffix('x') {
+        let v: f32 = num.trim().parse().ok()?;
+        if !v.is_finite() || v <= 0.0 {
+            return None;
+        }
+        return Some(DisplayScale::Fixed(((v * 100.0).round() as u32).clamp(100, 500)));
+    }
+    let v: f32 = s.parse().ok()?;
+    if !v.is_finite() || v <= 0.0 {
+        return None;
+    }
+    if v <= 5.0 {
+        // Multiplier shorthand (e.g. `1.25`, `1.5`, `2`).
+        Some(DisplayScale::Fixed(((v * 100.0).round() as u32).clamp(100, 500)))
+    } else if v >= 50.0 {
+        Some(DisplayScale::Fixed((v.round() as u32).clamp(100, 500)))
+    } else {
+        None
+    }
+}
+
+/// Advance the remote Windows display scale through standard Windows DPI stops
+/// (`100% → 125% → 150% → 175% → 200% → 100%`) for `Ctrl+Alt+Shift+S`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn next_display_scale(cur: u32, presses: u32) -> u32 {
+    const STOPS: [u32; 5] = [100, 125, 150, 175, 200];
+    let mut scale = if cur == 0 { 100 } else { cur };
+    for _ in 0..presses {
+        scale = STOPS.iter().copied().find(|&s| s > scale).unwrap_or(STOPS[0]);
+    }
+    scale
+}
+
 /// The session's RDP password, from the launcher (see `launcher`).
 pub(crate) const PASSWORD_ENV: &str = "RDPIO_PASSWORD";
 /// The session's Hyper password, from the launcher.
@@ -949,6 +1015,9 @@ struct Args {
     /// After connecting over Reverse Connect, attempt a direct UDP 3390
     /// Shortpath tunnel to the Cloud PC (`--shortpath`).
     shortpath: bool,
+    /// Write secret-safe Shortpath diagnostic JSONL capture to this path
+    /// (`--shortpath-capture <PATH>`, implies `--shortpath`).
+    shortpath_capture: Option<String>,
     /// Redirect the local default printer into the session (`--printer`).
     printer: bool,
     /// Redirect every printer this PC has (`--printers`).
@@ -993,6 +1062,11 @@ struct Args {
     /// Fewer pixels for a CPU-only host to encode → higher frame rate; the RTX
     /// client upscales to native on present. Default 1.0 (no scaling).
     render_scale: f32,
+    /// Remote Windows DPI display scale (`--display-scale auto|server|100..500`,
+    /// or `--scale 125` / `--scale 150%`). Defaults to `Auto` on Windows so the
+    /// remote session matches whichever monitor (laptop or desktop) it is on and
+    /// follows `WM_DPICHANGED` live.
+    display_scale: DisplayScale,
     /// Per-monitor windows (`--per-monitor` / `--multimon-windows`): span the
     /// remote desktop across all monitors (like `--multimon`) but present one
     /// borderless window per physical monitor, each showing its slice, so remote
@@ -1078,6 +1152,13 @@ struct Args {
     /// Host Microsoft's SlimCore Teams plugin too (`--teams-slimcore`; implies
     /// `--teams` when no WebRTC backend was picked, as Teams starts out on WebRTC).
     teams_slimcore: bool,
+    /// Disable automatic Teams optimization (SlimCore + WebRTC) on W365 (`--no-teams`).
+    no_teams: bool,
+    /// Host Microsoft's Multimedia Redirection (`MsMmrDVCPlugin.dll`) plugin
+    /// for local browser HTML5 video/WebRTC offload (`--mmr`; default-on for `--w365`).
+    mmr: bool,
+    /// Disable browser Multimedia Redirection (`--no-mmr`).
+    no_mmr: bool,
     /// Hyper Accelerator client (`--hyper`): sign in over RDP, then switch to
     /// rdpio's own low-latency stream if the host agent is running.
     hyper: bool,
@@ -1152,6 +1233,7 @@ impl Args {
             cpu_yuv: false,
             udp: false,
             shortpath: false,
+            shortpath_capture: None,
             printer: false,
         printers: false,
         com: false,
@@ -1170,6 +1252,11 @@ impl Args {
             force_avc444: false,
             no_avc: false,
             render_scale: 1.0,
+            display_scale: if cfg!(windows) {
+                DisplayScale::Auto
+            } else {
+                DisplayScale::ServerDefault
+            },
             per_monitor: false,
             no_seed: false,
             pace: 0,
@@ -1190,7 +1277,10 @@ impl Args {
             rdp_file: None,
             teams: false,
             teams_native: false,
-        teams_slimcore: false,
+            teams_slimcore: false,
+            no_teams: false,
+            mmr: false,
+            no_mmr: false,
             hyper: false,
             hyper_host: false,
             hyper_install: false,
@@ -1250,6 +1340,9 @@ impl Args {
                 "--teams" | "--webrtc" => args.teams = true,
                 "--teams-native" | "--webrtc-native" => args.teams_native = true,
                 "--teams-slimcore" => args.teams_slimcore = true,
+                "--no-teams" => args.no_teams = true,
+                "--mmr" => args.mmr = true,
+                "--no-mmr" => args.no_mmr = true,
                 "--low-latency" => {
                     args.low_latency = true;
                     low_latency_explicit = true;
@@ -1276,10 +1369,42 @@ impl Args {
                 }
                 "--force-avc" | "--force-avc444" => args.force_avc444 = true,
                 "--no-avc" => args.no_avc = true,
-                "--render-scale" | "--scale" => {
+                "--display-scale" | "--dpi-scale" | "--dpi" => {
+                    if let Some(v) = it.next() {
+                        if let Some(ds) = parse_display_scale(&v) {
+                            args.display_scale = ds;
+                        } else {
+                            tracing::warn!(value = %v, "unknown --display-scale value (use auto, server, or 100-500)");
+                        }
+                    }
+                }
+                "--render-scale" => {
                     if let Some(v) = it.next().and_then(|v| v.trim().parse::<f32>().ok()) {
                         args.render_scale = v.clamp(0.4, 1.0);
                         render_scale_explicit = true;
+                    }
+                }
+                "--scale" => {
+                    if let Some(v) = it.next() {
+                        let s = v.trim();
+                        // Values <= 1.0 (e.g. `0.75`, `0.5`) remain GPU render-scale
+                        // for backwards compatibility; `auto`, `server`, `N%`, `Nx`,
+                        // or percentages > 1.0 (e.g. `125`, `150`, `200`) set the
+                        // remote Windows DPI display scale.
+                        if !s.ends_with('%') && !s.ends_with(['x', 'X']) {
+                            if let Ok(f) = s.parse::<f32>() {
+                                if f <= 1.0 {
+                                    args.render_scale = f.clamp(0.4, 1.0);
+                                    render_scale_explicit = true;
+                                    continue;
+                                }
+                            }
+                        }
+                        if let Some(ds) = parse_display_scale(s) {
+                            args.display_scale = ds;
+                        } else {
+                            tracing::warn!(value = %v, "unknown --scale value (use 0.4-1.0 for render-scale, or auto/server/100-500 for display scale)");
+                        }
                     }
                 }
                 "--per-monitor" | "--multimon-windows" => args.per_monitor = true,
@@ -1321,6 +1446,10 @@ impl Args {
                 }
                 "--udp" => args.udp = true,
                 "--shortpath" => args.shortpath = true,
+                "--shortpath-capture" => {
+                    args.shortpath = true;
+                    args.shortpath_capture = it.next();
+                }
                 "--udp-debug" => {
                     args.udp = true;
                     args.udp_debug = true;
@@ -1523,6 +1652,12 @@ DISPLAY
     --width <PX>           Desktop width  (default: the window's client area).
     --height <PX>          Desktop height.
     --size <WxH>           Both at once, e.g. --size 2560x1440.
+    --display-scale <VAL>  Remote Windows DPI scale: auto (default on Windows;
+                           matches your laptop/desktop monitor and follows
+                           monitor switches live), server (leave to remote PC),
+                           or 100-500 (e.g. 100, 125, 150, 175, 200, or 150%).
+                           Also accepted via --scale 150 / --scale auto.
+                           Press Ctrl+Alt+Shift+S in-session to cycle live.
     --bpp <BITS>           Colour depth: 15, 16, 24 or 32. Default 32.
     --keyboard-layout <ID> Layout ID, decimal or 0x-hex (e.g. 0x0409 = US).
 
@@ -1648,9 +1783,18 @@ WINDOWS 365 / CLOUD PC
     --client-id <ID>       Override the OAuth client ID.
     --feed <URL>           Connect through a specific workspace feed URL.
     --rdp-file <PATH>      Read connection settings from an .rdp file.
+    --teams / --teams-native
+                           Enable Teams Optimized WebRTC offload (DLL or native
+                           cross-platform Rust engine). Auto-enabled on --w365
+                           alongside SlimCore VDI 2.0 (--no-teams disables).
+    --mmr / --no-mmr       Enable/disable browser Multimedia Redirection
+                           (MsMmrDVCPlugin.dll; auto-enabled on --w365).
 
 DIAGNOSTICS
     --log-file <PATH>      Write the log to a file as well as the console.
+    --shortpath-capture <PATH>
+                           Write secret-safe W365 Shortpath negotiation &
+                           signaling capture (JSONL; implies --shortpath).
     --replay-gfx <PATH>    Replay a captured EGFX stream offline (no server).
     --udp-debug            Verbose UDP transport tracing (implies --udp).
     --no-seed              Skip the initial full-desktop refresh request.
@@ -3069,6 +3213,24 @@ mod win {
                 tracing::debug!("AVC444 stream parse failed");
                 return Vec::new();
             };
+            // Per MS-RDPEGFX 2.2.4.5, LC=2 (`ChromaOnly`) carries ONLY the
+            // auxiliary chroma sub-stream (packed U/V chroma bands in luma +
+            // odd-column chroma in UV) — NOT a main AVC420 picture. Feeding it
+            // into the main H.264 decoder paints packed chroma bands directly
+            // onto the screen (wildly wrong green/magenta colors) and corrupts
+            // the main decoder's DPB reference frames until the next IDR.
+            if stream.lc == rdp_graphics::avc::Avc444Lc::ChromaOnly {
+                use std::sync::atomic::{AtomicBool, Ordering};
+                static LOGGED_CHROMA_ONLY: AtomicBool = AtomicBool::new(false);
+                if !LOGGED_CHROMA_ONLY.swap(true, Ordering::Relaxed) {
+                    tracing::info!(
+                        surface_id,
+                        "AVC444: skipping ChromaOnly (LC=2) auxiliary chroma refinement frame \
+                         to protect main 4:2:0 decoder"
+                    );
+                }
+                return Vec::new();
+            }
             let main_h264 = stream.stream1.h264.to_vec();
             let (sw, sh) = self.surface_dims(surface_id);
 
@@ -4219,6 +4381,24 @@ mod win {
             (width, height)
         };
 
+        // Resolve and publish Windows' remote display scale (%) BEFORE the
+        // initial connect so TS_UD_CS_CORE advertises the right DPI from the
+        // first frame (and every subsequent MS-RDPEDISP resize carries it).
+        let initial_display_scale = match args.display_scale {
+            crate::DisplayScale::Auto => crate::window::cursor_monitor_scale_percent(),
+            crate::DisplayScale::Fixed(p) => p,
+            crate::DisplayScale::ServerDefault => 0,
+        };
+        crate::session::DESKTOP_SCALE.store(
+            initial_display_scale,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        tracing::info!(
+            mode = ?args.display_scale,
+            scale_percent = initial_display_scale,
+            "remote Windows display scale configured"
+        );
+
         // First connection must succeed; the window + renderer are then reused
         // across any auto-reconnects. Retry a few times with exponential backoff so a
         // momentarily-unavailable server (rebooting, slow to listen) doesn't
@@ -4372,6 +4552,9 @@ mod win {
         let mut client = (width, height); // current window client size, for scaling
         let mut desktop = (desktop_w, desktop_h); // current remote desktop size (resizable)
         let mut last_pos = (0u16, 0u16); // last pointer position (desktop pixels)
+        let mut last_display_epoch = crate::window::display_epoch();
+        let mut last_window_dpi = window.scale_percent();
+        let mut current_display_scale = initial_display_scale;
         // Windows digitizer contact ids (TOUCHINPUT.dwID) are arbitrary u32
         // driver cursor ids; RDPEI contact ids must be stable 0-255 slots.
         let mut touch_slots: std::collections::HashMap<u32, u8> = std::collections::HashMap::new();
@@ -4553,6 +4736,8 @@ mod win {
                 control,
                 input_tcp,
                 protocol,
+                shortpath_udp,
+                shortpath_nano,
             } = conn;
             tracing::info!(?protocol, info = ?session.info(), "RDP session ACTIVE");
             // Start this connection with no stale wake-ups: network changes and
@@ -4583,12 +4768,48 @@ mod win {
             // direct TLS host (a real `host:port`); the Reverse Connect / WebSocket
             // transports have no direct address to dial, so they never bring up UDP.
             let direct_tls = matches!(transport, connect::Transport::Tls(_));
-            let udp_dial = (config.multitransport && direct_tls).then(|| crate::udp::UdpDial {
-                server: format!("{}:{}", config.hostname, config.port),
-                hostname: config.hostname.clone(),
-                accept_invalid_cert: config.allow_invalid_certificate,
-                debug: args.udp_debug,
-            });
+            let udp_dial = if config.multitransport && direct_tls {
+                Some(crate::udp::UdpDial {
+                    server: format!("{}:{}", config.hostname, config.port),
+                    hostname: config.hostname.clone(),
+                    accept_invalid_cert: config.allow_invalid_certificate,
+                    debug: args.udp_debug,
+                    nano_ice: None,
+                })
+            } else if config.multitransport {
+                if let Some((host, ice)) = shortpath_nano {
+                    tracing::info!(
+                        %host,
+                        "W365 Shortpath: public-network NanoICE transport wired into session"
+                    );
+                    Some(crate::udp::UdpDial {
+                        server: shortpath_udp
+                            .map(|(h, p)| format!("{h}:{p}"))
+                            .unwrap_or_default(),
+                        hostname: host,
+                        accept_invalid_cert: true,
+                        debug: args.udp_debug,
+                        nano_ice: Some(ice),
+                    })
+                } else {
+                    shortpath_udp.map(|(host, port)| {
+                        tracing::info!(
+                            host = %host,
+                            port,
+                            "W365 Shortpath: managed-network UDP multitransport target available"
+                        );
+                        crate::udp::UdpDial {
+                            server: format!("{host}:{port}"),
+                            hostname: host,
+                            accept_invalid_cert: true,
+                            debug: args.udp_debug,
+                            nano_ice: None,
+                        }
+                    })
+                }
+            } else {
+                None
+            };
             let mut input = input_tcp.map(|c| session.take_input_sender(c));
             let (input_tx, input_rx) = mpsc::channel::<Vec<inpdu::EventBytes>>();
             if let Some(sender) = input.as_mut() {
@@ -4600,9 +4821,9 @@ mod win {
             session.set_clipboard_provider(Box::new(
                 crate::clipboard::Win32Clipboard::new()
                     .with_download_dir(args.clipboard_dir.clone().map(std::path::PathBuf::from))
-                    // The window owns the clipboard so Windows can ask it to
-                    // render the session's files (WM_RENDERFORMAT) on a paste.
-                    .with_owner(window.hwnd_raw()),
+                    // The dedicated message-only clipboard window owns our
+                    // clipboard writes and delayed-render file offers.
+                    .with_owner(window.clipboard_hwnd_raw()),
             ));
             // WASAPI with a jitter buffer; RDPIO_RDPSND=waveout plays through
             // waveOut as before.
@@ -4633,10 +4854,18 @@ mod win {
             let gpu_device = renderer.device_context_clone();
             let gfx_caps = gfx_caps.clone();
             let no_seed = args.no_seed;
-            let teams = args.teams || args.teams_slimcore;
-            let teams_slimcore = args.teams_slimcore;
+            // On W365, automatically enable Teams optimization (SlimCore VDI 2.0
+            // + WebRTC fallback) and browser Multimedia Redirection (MMR) unless
+            // explicitly opted out with --no-teams / --no-mmr.
+            let no_teams = args.no_teams;
+            let teams = !no_teams && (args.teams || args.teams_slimcore || w365);
+            let teams_slimcore = !no_teams && (args.teams_slimcore || w365);
+            let mmr_enabled = !args.no_mmr
+                && (args.mmr || w365)
+                && std::env::var_os("RDPIO_MMR").is_none_or(|v| v != "0");
             crate::teams_slimcore::set_session_window(window.hwnd_raw(), desktop_w, desktop_h);
-            let teams_native = args.teams_native;
+            let teams_native = !no_teams
+                && (args.teams_native || (w365 && !crate::webrtc_addin::addin_available()));
             // Hyper: answer the host agent on its side channel (direct hosts only:
             // the stream goes straight to the RDP server's address).
             // Per-monitor windows render through their own swapchains; the
@@ -4772,75 +5001,63 @@ mod win {
                     let mic_ref = mic
                         .as_mut()
                         .map(|m| m as &mut dyn session::MicSource);
-                    // Teams "Optimized": bridge the `com.microsoft.rdc.dvc.webrtc.1`
-                    // channel client-side instead of declining it. Two backends:
-                    //   --teams-native → rdpio's own webrtc-rs engine (no MS binary;
-                    //                    the path that also runs on Linux),
-                    //   --teams        → host Microsoft's MsRdcWebRTCAddIn.dll.
-                    // Native wins if both are set. None (→ decline) if neither is
-                    // requested or the chosen backend fails to come up.
-                    let redirector: Option<Box<dyn rdp_graphics::redirect::DvcRedirector>> =
-                        if teams_native {
-                            tracing::info!("--teams-native: bringing up rdpio's native WebRTC engine");
-                            // Teams video goes to the UI thread as overlays drawn
-                            // straight onto the current desktop frame.
-                            let overlay: crate::teams_video::OverlayOut =
-                                Box::new(move |o: crate::teams_video::Overlay| {
-                                    let _ = overlay_tx.send(FrameMsg::Overlay(o));
-                                    crate::window::signal_frame();
-                                });
-                            let r = crate::webrtc_native::NativeWebRtcRedirector::new(overlay);
-                            tracing::info!(active = r.is_some(), "native Teams WebRTC engine status");
-                            r.map(|r| Box::new(r) as Box<dyn rdp_graphics::redirect::DvcRedirector>)
-                        } else if teams {
-                            tracing::info!("--teams: bringing up the Teams WebRTC redirector bridge");
-                            // Its video goes the same way as the native engine's.
-                            let overlay: crate::teams_video::OverlayOut =
-                                Box::new(move |o: crate::teams_video::Overlay| {
-                                    let _ = overlay_tx.send(FrameMsg::Overlay(o));
-                                    crate::window::signal_frame();
-                                });
-                            let r = crate::webrtc_addin::WebRtcRedirector::new(overlay);
-                            tracing::info!(active = r.is_some(), "Teams WebRTC redirector bridge status");
-                            r.map(|r| Box::new(r) as Box<dyn rdp_graphics::redirect::DvcRedirector>)
-                        } else {
-                            tracing::info!(
-                                "Teams WebRTC redirector not requested \
-                                 (pass --teams-native for the native engine, or --teams for the DLL)"
-                            );
-                            None
-                        };
-                    // SlimCore's plugin beside the WebRTC backend: each answers
-                    // its own channel, and Teams picks the stack it can. ON BY
-                    // DEFAULT on this branch: every session hosts Microsoft's
-                    // SlimCore plugin (--teams-slimcore asks for it explicitly;
-                    // RDPIO_SLIMCORE_PROBE=0 opts out) to watch which DVC it
-                    // listens on and how its handshake goes — the black-box
-                    // step toward SlimCore (VDI 2.0) support. A crash inside
-                    // the plugin kills the session process, which is part of
-                    // what this is meant to find out.
-                    let slimcore = (teams_slimcore
-                        || std::env::var_os("RDPIO_SLIMCORE_PROBE").is_none_or(|v| v != "0"))
+                    let make_overlay = |tx: mpsc::Sender<FrameMsg>| -> crate::teams_video::OverlayOut {
+                        Box::new(move |o: crate::teams_video::Overlay| {
+                            let _ = tx.send(FrameMsg::Overlay(o));
+                            crate::window::signal_frame();
+                        })
+                    };
+                    let mut redirectors: Vec<Box<dyn rdp_graphics::redirect::DvcRedirector>> = Vec::new();
+                    // 1. Teams SlimCore (VDI 2.0) — highest priority for Teams calls.
+                    let slimcore = (!no_teams
+                        && (teams_slimcore
+                            || std::env::var_os("RDPIO_SLIMCORE_PROBE").is_none_or(|v| v != "0")))
                         .then(crate::webrtc_addin::WebRtcRedirector::slimcore)
                         .flatten()
                         .map(|r| Box::new(r) as Box<dyn rdp_graphics::redirect::DvcRedirector>);
                     tracing::info!(requested = teams_slimcore, active = slimcore.is_some(), "Teams SlimCore plugin status");
                     crate::teams_slimcore::set_plugin_active(slimcore.is_some());
-                    let redirector: Option<Box<dyn rdp_graphics::redirect::DvcRedirector>> =
-                        match (redirector, slimcore) {
-                            (Some(r), Some(s)) => {
-                                Some(Box::new(rdp_graphics::redirect::ChainRedirector::new(vec![s, r])))
-                            }
-                            (r, s) => r.or(s),
-                        };
-                    let redirector: Option<Box<dyn rdp_graphics::redirect::DvcRedirector>> =
-                        match (redirector, hyper) {
-                            (Some(r), Some(h)) => Some(Box::new(rdp_graphics::redirect::ChainRedirector::new(
-                                vec![r, Box::new(h)],
-                            ))),
-                            (None, Some(h)) => Some(Box::new(h)),
-                            (r, None) => r,
-                        };
+                    if let Some(s) = slimcore {
+                        redirectors.push(s);
+                    }
+                    // 2. Multimedia Redirection (MMR) — offloads Edge/Chrome HTML5 video & web calls.
+                    if mmr_enabled {
+                        let mmr = crate::webrtc_addin::WebRtcRedirector::mmr(make_overlay(overlay_tx.clone()));
+                        tracing::info!(active = mmr.is_some(), "Multimedia Redirection (MMR) plugin status");
+                        if let Some(m) = mmr {
+                            redirectors.push(Box::new(m));
+                        }
+                    }
+                    // 3. Teams WebRTC fallback (`--teams-native` portable Rust engine, or MS add-in DLL).
+                    if teams_native {
+                        tracing::info!("bringing up rdpio's native cross-platform Teams WebRTC engine");
+                        let r = crate::webrtc_native::NativeWebRtcRedirector::new(make_overlay(overlay_tx.clone()));
+                        tracing::info!(active = r.is_some(), "native Teams WebRTC engine status");
+                        if let Some(r) = r {
+                            redirectors.push(Box::new(r));
+                        }
+                    } else if teams {
+                        tracing::info!("bringing up the Teams WebRTC redirector bridge");
+                        let r = crate::webrtc_addin::WebRtcRedirector::new(make_overlay(overlay_tx.clone()));
+                        tracing::info!(active = r.is_some(), "Teams WebRTC redirector bridge status");
+                        if let Some(r) = r {
+                            redirectors.push(Box::new(r));
+                        }
+                    } else {
+                        tracing::info!(
+                            "Teams WebRTC redirector not requested \
+                             (pass --teams-native for the native engine, or --teams for the DLL)"
+                        );
+                    }
+                    // 4. Hyper Accelerator side channel (direct hosts only).
+                    if let Some(h) = hyper {
+                        redirectors.push(Box::new(h));
+                    }
+                    let redirector: Option<Box<dyn rdp_graphics::redirect::DvcRedirector>> = match redirectors.len() {
+                        0 => None,
+                        1 => redirectors.pop(),
+                        _ => Some(Box::new(rdp_graphics::redirect::ChainRedirector::new(redirectors))),
+                    };
                     let result = session::run_graphics_session(
                         &mut transport,
                         &mut session,
@@ -4950,20 +5167,86 @@ mod win {
                         }
                         // Ctrl+Shift+M says on screen what it did, for 2 s, in
                         // the hint's spot (whatever was there is asked for again).
-                        if let Some(text) = crate::hotkeys::toggle_notice(
-                            crate::window::capture_mode(),
-                            crate::window::system_keys_to_host(),
-                            false,
-                        ) {
-                            if let (Some((hw, hh, _)), false) = (&hint, hint_erased) {
-                                crate::session::request_refresh(16, 16, *hw as u32 + 1, *hh as u32 + 1);
+                            let text_opt = crate::hotkeys::toggle_notice(
+                                crate::window::capture_mode(),
+                                crate::window::system_keys_to_host(),
+                                false,
+                            )
+                            .map(str::to_string);
+                            // Also check for live Windows DPI display scale updates:
+                            // (1) Auto mode following WM_DPICHANGED when the window moves
+                            //     between a laptop display and an external desktop monitor;
+                            // (2) Ctrl+Alt+Shift+S manual live scale cycling.
+                            let mut scale_notice: Option<String> = None;
+                            let send_display_scale = |new_scale: u32, reason: &str| {
+                                crate::session::DESKTOP_SCALE.store(
+                                    new_scale,
+                                    std::sync::atomic::Ordering::Relaxed,
+                                );
+                                if worker_alive {
+                                    let monitors = if args.multimon || per_monitor {
+                                        config.monitors.clone()
+                                    } else {
+                                        let (rw, rh) = if args.render_scale < 0.999 {
+                                            crate::scaled_desktop_dims(
+                                                client.0,
+                                                client.1,
+                                                args.render_scale,
+                                            )
+                                        } else {
+                                            client
+                                        };
+                                        vec![rdp_pdu::gcc::MonitorDef {
+                                            left: 0,
+                                            top: 0,
+                                            right: rw as i32 - 1,
+                                            bottom: rh as i32 - 1,
+                                            primary: true,
+                                        }]
+                                    };
+                                    crate::session::request_resize(monitors);
+                                }
+                                tracing::info!(scale = new_scale, reason, "updating remote display scale");
+                            };
+                            let epoch = crate::window::display_epoch();
+                            if epoch != last_display_epoch {
+                                last_display_epoch = epoch;
+                                let win_dpi = window.scale_percent();
+                                if win_dpi != last_window_dpi {
+                                    last_window_dpi = win_dpi;
+                                    if args.display_scale == crate::DisplayScale::Auto
+                                        && win_dpi != current_display_scale
+                                    {
+                                        current_display_scale = win_dpi;
+                                        send_display_scale(win_dpi, "monitor DPI changed (auto)");
+                                        scale_notice =
+                                            Some(format!("Display scale: {win_dpi}% (auto)"));
+                                    }
+                                }
                             }
-                            crate::hyper_overlay::set_picture_width(desktop.0 as u32);
-                            hint = crate::hyper_overlay::render(&[text.to_string()]);
-                            hint_until = std::time::Instant::now() + Duration::from_secs(2);
-                            hint_repaint = std::time::Instant::now() - Duration::from_secs(1);
-                            hint_erased = false;
-                        }
+                            let scale_presses = crate::window::take_display_scale_cycle();
+                            if scale_presses > 0 {
+                                let base = if current_display_scale > 0 {
+                                    current_display_scale
+                                } else {
+                                    window.scale_percent()
+                                };
+                                let next = crate::next_display_scale(base, scale_presses);
+                                current_display_scale = next;
+                                send_display_scale(next, "Ctrl+Alt+Shift+S");
+                                scale_notice =
+                                    Some(format!("Display scale: {next}%  (Ctrl+Alt+Shift+S)"));
+                            }
+                            if let Some(text) = scale_notice.or(text_opt) {
+                                if let (Some((hw, hh, _)), false) = (&hint, hint_erased) {
+                                    crate::session::request_refresh(16, 16, *hw as u32 + 1, *hh as u32 + 1);
+                                }
+                                crate::hyper_overlay::set_picture_width(desktop.0 as u32);
+                                hint = crate::hyper_overlay::render(&[text]);
+                                hint_until = std::time::Instant::now() + Duration::from_secs(2);
+                                hint_repaint = std::time::Instant::now() - Duration::from_secs(1);
+                                hint_erased = false;
+                            }
                         // Back from sleep: the socket is very likely dead without
                         // knowing it (no FIN/RST reached us, and an idle session
                         // sends nothing that would find out), leaving a frozen
@@ -6355,5 +6638,33 @@ mod policy_tests {
         assert_eq!(size, (3840, 1080));
         assert_eq!((defs[0].left, defs[0].right), (0, 1919));
         assert_eq!(slices[1], ((1920, 0), (1920, 1080)));
+    }
+
+    #[test]
+    fn display_scale_parser_accepts_auto_server_percent_and_multipliers() {
+        use super::{next_display_scale, parse_display_scale, DisplayScale};
+
+        assert_eq!(parse_display_scale("auto"), Some(DisplayScale::Auto));
+        assert_eq!(parse_display_scale("AUTO"), Some(DisplayScale::Auto));
+        assert_eq!(parse_display_scale("server"), Some(DisplayScale::ServerDefault));
+        assert_eq!(parse_display_scale("off"), Some(DisplayScale::ServerDefault));
+        assert_eq!(parse_display_scale("100"), Some(DisplayScale::Fixed(100)));
+        assert_eq!(parse_display_scale("125%"), Some(DisplayScale::Fixed(125)));
+        assert_eq!(parse_display_scale("150"), Some(DisplayScale::Fixed(150)));
+        assert_eq!(parse_display_scale("1.5x"), Some(DisplayScale::Fixed(150)));
+        assert_eq!(parse_display_scale("1.25"), Some(DisplayScale::Fixed(125)));
+        assert_eq!(parse_display_scale("2x"), Some(DisplayScale::Fixed(200)));
+        assert_eq!(parse_display_scale("600%"), Some(DisplayScale::Fixed(500)));
+        assert_eq!(parse_display_scale("bogus"), None);
+        assert_eq!(parse_display_scale("0"), None);
+
+        assert_eq!(next_display_scale(100, 1), 125);
+        assert_eq!(next_display_scale(125, 1), 150);
+        assert_eq!(next_display_scale(150, 1), 175);
+        assert_eq!(next_display_scale(175, 1), 200);
+        assert_eq!(next_display_scale(200, 1), 100);
+        assert_eq!(next_display_scale(135, 1), 150);
+        assert_eq!(next_display_scale(0, 1), 125);
+        assert_eq!(next_display_scale(100, 2), 150);
     }
 }

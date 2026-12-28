@@ -18,19 +18,35 @@ pub const PROTOCOL_UDPFECR: u16 = 0x0001;
 /// `INITIATE_REQUEST_PROTOCOL_UDPFECL` — lossy UDP (forward-error-corrected).
 pub const PROTOCOL_UDPFECL: u16 = 0x0002;
 
+/// Extended flags in the 2-byte `reserved` field of `InitiateRequest` (observed
+/// in AVD/W365 Shortpath `rdclientax.dll`).
+/// Bit 0: trailing ICE candidates / Shortpath data follows the 16-byte cookie.
+pub const FLAG_ICE_DATA: u16 = 0x0001;
+/// Bit 1: the last 4 bytes of the PDU carry a custom UDP port range `(min, max)`.
+pub const FLAG_ICE_PORT_RANGE: u16 = 0x0002;
+
 /// `S_OK` — the client accepts and will attempt the requested transport.
 pub const HR_S_OK: u32 = 0x0000_0000;
 /// `E_ABORT` — the client declines the transport (stay on TCP).
 pub const HR_E_ABORT: u32 = 0x8000_4004;
 
-/// A parsed Server Initiate Multitransport Request (2.2.15.1).
+/// A parsed Server Initiate Multitransport Request (2.2.15.1), including
+/// optional AVD/W365 Shortpath ICE flags and trailing payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InitiateRequest {
     pub request_id: u32,
     /// `PROTOCOL_UDPFECR` (reliable) or `PROTOCOL_UDPFECL` (lossy).
     pub requested_protocol: u16,
+    /// Extended flags (MS-RDPBCGR `reserved` field; bit 0 = ICE data, bit 1 =
+    /// custom port range).
+    pub flags: u16,
     /// 16-byte cookie echoed into the RDPEMT tunnel handshake.
     pub security_cookie: [u8; 16],
+    /// Optional custom ICE UDP port range `(min, max)` when `FLAG_ICE_PORT_RANGE`
+    /// is set.
+    pub port_range: Option<(u16, u16)>,
+    /// Any trailing payload bytes after the 24-byte base request (e.g. ICE data).
+    pub extra_data: Vec<u8>,
 }
 
 impl InitiateRequest {
@@ -40,12 +56,16 @@ impl InitiateRequest {
         self.requested_protocol == PROTOCOL_UDPFECL
     }
 
-    /// Parse the 24-byte request body (requestId, requestedProtocol, reserved,
-    /// securityCookie). On the TLS path the server prefixes the 4-byte Basic
-    /// Security Header carrying `SEC_TRANSPORT_REQ` (2.2.15.1); that framing is
-    /// tried first — but only committed when the stripped bytes actually parse,
-    /// because a headerless requestId with bit 1 set looks identical up front.
-    /// Returns `None` if too short or the protocol is unknown.
+    /// True if the server flagged ICE/Shortpath data in this request.
+    pub fn has_ice_data(&self) -> bool {
+        self.flags & FLAG_ICE_DATA != 0
+    }
+
+    /// Parse a Server Initiate Multitransport Request (24+ bytes). On the TLS
+    /// path the server prefixes the 4-byte Basic Security Header carrying
+    /// `SEC_TRANSPORT_REQ` (2.2.15.1); that framing is tried first — and when
+    /// `body.len() > 64` we require `SEC_TRANSPORT_REQ` so arbitrary Share PDUs
+    /// cannot false-match.
     pub fn parse(body: &[u8]) -> Option<Self> {
         if let (Some(flags), Some(0)) = (u16le(body, 0), u16le(body, 2)) {
             if flags & crate::security::SEC_TRANSPORT_REQ != 0 {
@@ -54,10 +74,16 @@ impl InitiateRequest {
                 }
             }
         }
-        Self::parse_body(body)
+        // Only try headerless fallback on small (24..=64 B) packets so large
+        // non-transport PDUs can't accidentally match.
+        if body.len() <= 64 {
+            Self::parse_body(body)
+        } else {
+            None
+        }
     }
 
-    /// Parse a bare (header-stripped) 24-byte request body.
+    /// Parse a bare (header-stripped) 24+-byte request body.
     fn parse_body(body: &[u8]) -> Option<Self> {
         if body.len() < 24 {
             return None;
@@ -67,13 +93,30 @@ impl InitiateRequest {
         if requested_protocol != PROTOCOL_UDPFECR && requested_protocol != PROTOCOL_UDPFECL {
             return None;
         }
-        // body[6..8] = reserved.
+        let flags = u16::from_le_bytes([body[6], body[7]]);
         let mut security_cookie = [0u8; 16];
         security_cookie.copy_from_slice(&body[8..24]);
+        let mut extra_end = body.len();
+        let port_range = if flags & FLAG_ICE_PORT_RANGE != 0 && body.len() >= 28 {
+            let min = u16::from_le_bytes([body[body.len() - 4], body[body.len() - 3]]);
+            let max = u16::from_le_bytes([body[body.len() - 2], body[body.len() - 1]]);
+            extra_end = body.len() - 4;
+            Some((min, max))
+        } else {
+            None
+        };
+        let extra_data = if extra_end > 24 {
+            body[24..extra_end].to_vec()
+        } else {
+            Vec::new()
+        };
         Some(Self {
             request_id,
             requested_protocol,
+            flags,
             security_cookie,
+            port_range,
+            extra_data,
         })
     }
 }

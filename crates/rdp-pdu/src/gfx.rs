@@ -31,8 +31,10 @@ pub const CMDID_CACHE_IMPORT_OFFER: u16 = 0x0010;
 pub const CMDID_CACHE_IMPORT_REPLY: u16 = 0x0011;
 pub const CMDID_CAPS_ADVERTISE: u16 = 0x0012;
 pub const CMDID_CAPS_CONFIRM: u16 = 0x0013;
-pub const CMDID_MAP_SURFACE_TO_WINDOW: u16 = 0x0016;
-pub const CMDID_QOE_FRAME_ACKNOWLEDGE: u16 = 0x0018;
+pub const CMDID_MAP_SURFACE_TO_WINDOW: u16 = 0x0015;
+pub const CMDID_QOE_FRAME_ACKNOWLEDGE: u16 = 0x0016;
+pub const CMDID_MAP_SURFACE_TO_SCALED_OUTPUT: u16 = 0x0017;
+pub const CMDID_MAP_SURFACE_TO_SCALED_WINDOW: u16 = 0x0018;
 
 // --- Capability versions (MS-RDPEGFX 2.2.3) ---------------------------------
 pub const CAPVERSION_8: u32 = 0x0008_0004;
@@ -44,6 +46,16 @@ pub const CAPVERSION_103: u32 = 0x000A_0301;
 pub const CAPVERSION_104: u32 = 0x000A_0400;
 pub const CAPVERSION_105: u32 = 0x000A_0502;
 pub const CAPVERSION_106: u32 = 0x000A_0600;
+pub const CAPVERSION_106_ERR: u32 = 0x000A_0601;
+pub const CAPVERSION_107: u32 = 0x000A_0701;
+
+// --- Capability flags (MS-RDPEGFX 2.2.3) ------------------------------------
+pub const CAPS_FLAG_THINCLIENT: u32 = 0x0000_0001;
+pub const CAPS_FLAG_SMALL_CACHE: u32 = 0x0000_0002;
+pub const CAPS_FLAG_AVC420_ENABLED: u32 = 0x0000_0010;
+pub const CAPS_FLAG_AVC_DISABLED: u32 = 0x0000_0020;
+pub const CAPS_FLAG_AVC_THINCLIENT: u32 = 0x0000_0040;
+pub const CAPS_FLAG_SCALEDMAP_DISABLE: u32 = 0x0000_0080;
 
 // --- Codec identifiers (MS-RDPEGFX 2.2.4.1 RDPGFX_WIRE_TO_SURFACE_PDU_1) -----
 pub const CODECID_UNCOMPRESSED: u16 = 0x0000;
@@ -167,6 +179,14 @@ pub enum GfxCommand {
         x: u32,
         y: u32,
     },
+    /// `RDPGFX_MAP_SURFACE_TO_SCALED_OUTPUT_PDU` (MS-RDPEGFX 2.2.2.21, v10.4+).
+    MapSurfaceToScaledOutput {
+        surface_id: u16,
+        x: u32,
+        y: u32,
+        target_width: u32,
+        target_height: u32,
+    },
     StartFrame {
         timestamp: u32,
         frame_id: u32,
@@ -269,6 +289,16 @@ fn parse_one(cmd_id: u16, body: &[u8]) -> GfxCommand {
                 // body[2..4] reserved
                 x: u32le(body, 4)?,
                 y: u32le(body, 8)?,
+            })
+        })(),
+        CMDID_MAP_SURFACE_TO_SCALED_OUTPUT => (|| {
+            Some(GfxCommand::MapSurfaceToScaledOutput {
+                surface_id: u16le(body, 0)?,
+                // body[2..4] reserved
+                x: u32le(body, 4)?,
+                y: u32le(body, 8)?,
+                target_width: u32le(body, 12)?,
+                target_height: u32le(body, 16)?,
             })
         })(),
         CMDID_START_FRAME => (|| {
@@ -433,6 +463,25 @@ pub fn frame_acknowledge(queue_depth: u32, frame_id: u32, total_frames_decoded: 
     put_u32(queue_depth, &mut out);
     put_u32(frame_id, &mut out);
     put_u32(total_frames_decoded, &mut out);
+    out
+}
+
+/// Build a client `RDPGFX_QOE_FRAME_ACKNOWLEDGE_PDU` (MS-RDPEGFX 2.2.2.20,
+/// `cmdId = 0x0016`). Only valid after the server confirms `CAPVERSION_10` or
+/// higher. Reports per-frame decode and render durations in milliseconds so
+/// modern Windows 11 / W365 hosts can accurately pace high-FPS streams.
+pub fn qoe_frame_acknowledge(
+    frame_id: u32,
+    timestamp_ms: u32,
+    time_diff_se_ms: u16,
+    time_diff_edr_ms: u16,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(20);
+    GfxHeader::write(CMDID_QOE_FRAME_ACKNOWLEDGE, 20, &mut out);
+    put_u32(frame_id, &mut out);
+    put_u32(timestamp_ms, &mut out);
+    put_u16(time_diff_se_ms, &mut out);
+    put_u16(time_diff_edr_ms, &mut out);
     out
 }
 
@@ -602,6 +651,38 @@ mod tests {
         assert_eq!(ack.len(), 20);
         assert_eq!(u32le(&ack, 12).unwrap(), 42); // frameId
         assert_eq!(u32le(&ack, 16).unwrap(), 100); // totalFramesDecoded
+    }
+
+    #[test]
+    fn qoe_frame_acknowledge_and_scaled_map_layout() {
+        let qoe = qoe_frame_acknowledge(77, 12_345, 4, 2);
+        let h = GfxHeader::parse(&qoe).unwrap();
+        assert_eq!(h.cmd_id, CMDID_QOE_FRAME_ACKNOWLEDGE);
+        assert_eq!(h.cmd_id, 0x0016);
+        assert_eq!(h.pdu_length, 20);
+        assert_eq!(qoe.len(), 20);
+        assert_eq!(u32le(&qoe, 8).unwrap(), 77);
+        assert_eq!(u32le(&qoe, 12).unwrap(), 12_345);
+        assert_eq!(u16le(&qoe, 16).unwrap(), 4);
+        assert_eq!(u16le(&qoe, 18).unwrap(), 2);
+
+        let mut body = Vec::new();
+        put_u16(3, &mut body);
+        put_u16(0, &mut body);
+        put_u32(100, &mut body);
+        put_u32(200, &mut body);
+        put_u32(1920, &mut body);
+        put_u32(1080, &mut body);
+        assert_eq!(
+            parse_commands(&pdu(CMDID_MAP_SURFACE_TO_SCALED_OUTPUT, &body)),
+            vec![GfxCommand::MapSurfaceToScaledOutput {
+                surface_id: 3,
+                x: 100,
+                y: 200,
+                target_width: 1920,
+                target_height: 1080,
+            }]
+        );
     }
 
     #[test]
